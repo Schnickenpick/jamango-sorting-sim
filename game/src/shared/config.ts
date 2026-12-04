@@ -1,8 +1,15 @@
 import { STARTER_ALGORITHM } from "./algorithms";
+import { formatMoneyShort } from "./format";
 import type { AlgorithmTier, Upgrades } from "./types";
 
-export const STARTING_MONEY = 100;
+export const STARTING_MONEY = 250;
 export const MAX_BARS = 60;
+
+/** Global income scaling. Every per-bar payout is multiplied by this. */
+export const INCOME_MULTIPLIER = 3;
+
+/** Extra payout for finishing a round, as a fraction of the per-bar total. */
+export const SOLVE_BONUS_FRACTION = 0.25;
 
 export const TIER_ORDER: AlgorithmTier[] = ["common", "rare", "epic", "legendary", "mythic"];
 
@@ -26,11 +33,12 @@ export function barsForLevel(level: number): number {
 }
 
 export function payoutForLevel(level: number): number {
-    return 1 + Math.max(0, Math.floor(level));
+    const base = Math.pow(1.7, Math.max(0, Math.floor(level)));
+    return Math.max(1, Math.round(base * INCOME_MULTIPLIER));
 }
 
 export function speedForLevel(level: number): number {
-    return 1 + Math.max(0, Math.floor(level)) * 0.35;
+    return 1 + Math.max(0, Math.floor(level)) * 0.3;
 }
 
 export interface UpgradeDef {
@@ -51,8 +59,8 @@ export const UPGRADES: UpgradeDef[] = [
         name: "Bar Count",
         icon: "📊",
         description: "More bars means a bigger payout every round, but longer sorts.",
-        baseCost: 50,
-        growth: 1.6,
+        baseCost: 30,
+        growth: 2.1,
         maxLevel: 12,
         currentText: (level) => `${barsForLevel(level)} bars`,
         nextText: (level) => `${barsForLevel(level + 1)} bars`,
@@ -61,21 +69,21 @@ export const UPGRADES: UpgradeDef[] = [
         id: "payout",
         name: "Money Per Bar",
         icon: "💰",
-        description: "Every single bar is worth more when the round completes.",
-        baseCost: 75,
-        growth: 1.75,
-        maxLevel: 15,
-        currentText: (level) => `$${payoutForLevel(level)} / bar`,
-        nextText: (level) => `$${payoutForLevel(level + 1)} / bar`,
+        description: "Every bar pays out the moment it locks into its sorted spot. Finishing the round adds a solve bonus.",
+        baseCost: 50,
+        growth: 2.1,
+        maxLevel: 20,
+        currentText: (level) => `${formatMoneyShort(payoutForLevel(level))} / bar`,
+        nextText: (level) => `${formatMoneyShort(payoutForLevel(level + 1))} / bar`,
     },
     {
         id: "speed",
         name: "Sort Speed",
         icon: "⚡",
         description: "Runs the sorting algorithm faster. Applies immediately.",
-        baseCost: 60,
-        growth: 1.7,
-        maxLevel: 12,
+        baseCost: 40,
+        growth: 2.1,
+        maxLevel: 15,
         currentText: (level) => `${speedForLevel(level).toFixed(2)}x`,
         nextText: (level) => `${speedForLevel(level + 1).toFixed(2)}x`,
     },
@@ -103,40 +111,40 @@ export const LOOT_BOXES: LootBoxDef[] = [
         id: "wooden",
         name: "Wooden Crate",
         tier: "common",
-        price: 150,
-        description: "A humble crate. Most drops are common, but luck happens.",
+        price: 200,
+        description: "A humble crate. Tops out at epic, so it dries up once the low tiers are collected.",
         odds: { common: 70, rare: 25, epic: 5, legendary: 0, mythic: 0 },
     },
     {
         id: "silver",
         name: "Silver Crate",
         tier: "rare",
-        price: 700,
-        description: "Better odds and a real chance at something epic.",
+        price: 1_500,
+        description: "Better odds and a real chance at something epic or legendary.",
         odds: { common: 30, rare: 45, epic: 20, legendary: 5, mythic: 0 },
     },
     {
         id: "golden",
         name: "Golden Crate",
         tier: "epic",
-        price: 2800,
-        description: "Epic is the most likely drop, with legendary and mythic teases.",
+        price: 15_000,
+        description: "Epic is the most likely drop, with a rare 3% mythic roll.",
         odds: { common: 10, rare: 30, epic: 40, legendary: 17, mythic: 3 },
     },
     {
         id: "crystal",
         name: "Crystal Crate",
         tier: "legendary",
-        price: 11000,
-        description: "Legendary odds. A genuine shot at a mythic algorithm.",
+        price: 150_000,
+        description: "Legendary odds and a 15% mythic roll. Never a guaranteed mythic.",
         odds: { common: 2, rare: 10, epic: 33, legendary: 40, mythic: 15 },
     },
     {
         id: "cosmic",
         name: "Cosmic Crate",
         tier: "mythic",
-        price: 35000,
-        description: "The endgame crate. Mythics are the headline act.",
+        price: 1_000_000,
+        description: "The endgame crate. 40% mythic odds, and the best shot at the last algorithm.",
         odds: { common: 0, rare: 4, epic: 16, legendary: 40, mythic: 40 },
     },
 ];

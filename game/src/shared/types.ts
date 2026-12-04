@@ -37,6 +37,9 @@ export type Panel = "upgrades" | "shop" | "algorithms" | null;
 export interface Reveal {
     kind: "algorithm" | "refund";
     boxName: string;
+    boxId?: string;
     algorithmId?: string;
     refund?: number;
+    /** Refund reason: full collection or no eligible drop for the rolled tier. */
+    reason?: "complete" | "no-drop";
 }

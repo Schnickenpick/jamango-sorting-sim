@@ -151,7 +151,7 @@ myButton.addEventListener("pointerdown", () => useAbility()); // mobile UI butto
 
 ## Your Game
 - AFK sorting simulator: a fully client-side GUI game drawn with `J.onGameUiCanvas` (bars/background) plus vanilla DOM under `J.uiElement` (HUD, modals, loot reveals).
-- Bars are randomized each round and auto-sorted by the equipped algorithm. Compared/swapped bars flash white; completed rounds flash every bar high-to-low, pay out per bar, then restart.
+- Bars are randomized each round and auto-sorted by the equipped algorithm. Compared/swapped bars flash white; every bar pays out the moment it locks into its final slot, then completed rounds flash every bar high-to-low and add a solve bonus before restarting.
 - Three upgrades (bar count, money per bar, sort speed) and five loot crates that unlock ten algorithms across common → mythic tiers.
 - Progress is stored per player with `J.getPlayerPersistentData` / `J.setPlayerPersistentData`; client requests/saves through commands in `src/shared/commands.ts`.
 - Balance tuning lives in `src/shared/config.ts`; algorithm generators and metadata live in `src/shared/algorithms.ts`; central runtime state is `src/client/game.ts`.

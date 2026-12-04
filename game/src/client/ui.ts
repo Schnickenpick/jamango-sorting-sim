@@ -1,6 +1,6 @@
 import * as J from "jamango";
 import { TIER_INFO } from "../shared/config";
-import { formatInt, formatMoney, formatMoneyCompact } from "../shared/format";
+import { formatInt, formatMoney, formatMoneyCompact, formatMoneyShort } from "../shared/format";
 import type { Panel } from "../shared/types";
 import {
     closePanel,
@@ -10,9 +10,11 @@ import {
     perBarReward,
     setPanel,
     shuffleNow,
+    solveBonus,
     state,
 } from "./game";
 import { buildPanelBody, buildRevealCard } from "./uiPanels";
+import { startCaseReveal } from "./caseOpening";
 import { el, setTierVars } from "./uiDom";
 import { UI_CSS, UI_STYLE_ID } from "./uiStyles";
 
@@ -50,6 +52,7 @@ const last = {
     speed: "",
     algoId: "",
     payout: -1,
+    bonus: -1,
     sortedPhase: false,
     panel: undefined as OpenPanel | undefined,
     panelRev: -1,
@@ -217,6 +220,7 @@ function build(): void {
     last.speed = "";
     last.algoId = "";
     last.payout = -1;
+    last.bonus = -1;
     last.sortedPhase = false;
     last.panel = undefined;
     last.panelRev = -1;
@@ -264,7 +268,9 @@ function syncReveal(): void {
     const reveal = state.ui.reveal;
     if (reveal) {
         refs.reveal.classList.add("open");
-        refs.revealCard.replaceChildren(buildRevealCard(reveal));
+        const card = buildRevealCard(reveal);
+        refs.revealCard.replaceChildren(card);
+        startCaseReveal(card);
     } else {
         refs.reveal.classList.remove("open");
         refs.revealCard.replaceChildren();
@@ -339,9 +345,12 @@ export function syncUI(force = false): void {
     }
 
     const payout = perBarReward();
-    if (force || payout !== last.payout) {
-        refs.algoPayout.textContent = `+${formatMoney(payout)} / bar`;
+    const bonus = solveBonus();
+    if (force || payout !== last.payout || bonus !== last.bonus) {
+        refs.algoPayout.textContent = `+${formatMoneyShort(payout)} / bar`;
+        refs.algoBadge.title = `Each bar pays ${formatMoney(payout)} when it locks into place. Full solve bonus: ${formatMoney(bonus)}.`;
         last.payout = payout;
+        last.bonus = bonus;
     }
 
     const sortedPhase = state.phase === "celebrate";

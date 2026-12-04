@@ -1,5 +1,5 @@
-import { formatMoney } from "../shared/format";
-import { isFlashing, state } from "./game";
+import { formatMoneyShort } from "../shared/format";
+import { isFlashing, perBarReward, state } from "./game";
 import { sidePanelInset } from "./layout";
 
 interface BackgroundCache {
@@ -197,8 +197,31 @@ export function renderBars(
                 ctx.textAlign = "center";
                 ctx.textBaseline = "alphabetic";
                 ctx.font = "800 10px Quicksand, 'Segoe UI', sans-serif";
-                ctx.fillText(`+${formatMoney(celebration.perBar)}`, x + barW / 2, Math.max(top + 12, y - 6));
+                ctx.fillText(`+${formatMoneyShort(celebration.perBar)}`, x + barW / 2, Math.max(top + 12, y - 6));
                 ctx.restore();
+            }
+        }
+
+        // Bars pay out the moment they lock into place, so pop the same label during sorting.
+        const lockTime = state.lockFx[i];
+        if (state.phase === "sorting" && showPayoutLabels && lockTime >= 0) {
+            const elapsed = state.time - lockTime;
+            if (elapsed >= 0 && elapsed <= 0.9) {
+                const alpha = Math.max(0, Math.min(1, Math.min(elapsed * 6, (0.9 - elapsed) * 4)));
+                if (alpha > 0.02) {
+                    ctx.save();
+                    ctx.globalAlpha = alpha;
+                    ctx.fillStyle = "rgba(134, 239, 172, 0.95)";
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "alphabetic";
+                    ctx.font = "800 10px Quicksand, 'Segoe UI', sans-serif";
+                    ctx.fillText(
+                        `+${formatMoneyShort(perBarReward())}`,
+                        x + barW / 2,
+                        Math.max(top + 12, y - 6 - elapsed * 16),
+                    );
+                    ctx.restore();
+                }
             }
         }
     }
@@ -225,7 +248,16 @@ export function renderBars(
             ctx.shadowBlur = 18;
             ctx.fillStyle = "#fde68a";
             ctx.font = `800 ${Math.min(28, Math.max(17, areaW * 0.026))}px Quicksand, 'Segoe UI', sans-serif`;
-            ctx.fillText(`+${formatMoney(celebration.total)}`, cx, cy + Math.min(58, height * 0.07));
+            ctx.fillText(`+${formatMoneyShort(celebration.total)}`, cx, cy + Math.min(58, height * 0.07));
+            if (celebration.bonus > 0) {
+                ctx.fillStyle = "rgba(253, 224, 71, 0.75)";
+                ctx.font = "800 11px Quicksand, 'Segoe UI', sans-serif";
+                ctx.fillText(
+                    `${formatMoneyShort(celebration.bonus)} solve bonus`,
+                    cx,
+                    cy + Math.min(78, height * 0.094),
+                );
+            }
             ctx.restore();
         }
     }

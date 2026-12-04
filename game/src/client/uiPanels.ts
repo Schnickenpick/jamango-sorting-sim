@@ -1,9 +1,10 @@
-import { ALGORITHMS, ALGORITHM_BY_ID } from "../shared/algorithms";
+import { ALGORITHMS } from "../shared/algorithms";
 import { LOOT_BOXES, TIER_INFO, TIER_ORDER, UPGRADES, upgradeCost } from "../shared/config";
 import { formatMoney, formatMoneyCompact } from "../shared/format";
 import type { AlgorithmMeta, AlgorithmTier, Panel, Reveal } from "../shared/types";
-import { buyUpgrade, closeReveal, openBox, selectAlgorithm, state } from "./game";
-import { actionButton, el, miniStat, rowAction, setTierVars, tierChip } from "./uiDom";
+import { buyUpgrade, boxHasNewDrops, closeReveal, openBox, selectAlgorithm, state } from "./game";
+import { buildCaseReveal } from "./caseOpening";
+import { actionButton, el, rowAction, setTierVars, tierChip } from "./uiDom";
 
 const BOX_ICONS: Record<string, string> = {
     common: "📦",
@@ -127,10 +128,15 @@ function buildShop(): HTMLElement {
 
     for (const box of LOOT_BOXES) {
         const info = TIER_INFO[box.tier];
+        const hasNew = boxHasNewDrops(box);
         const { row, main } = sideRow(BOX_ICONS[box.tier] ?? "📦", box.tier, box.name, info.label);
-        main.appendChild(rowSub(oddsText(box)));
+        main.appendChild(rowSub(hasNew ? oddsText(box) : "All drops collected"));
         main.appendChild(oddsBar(box));
-        row.appendChild(rowAction(priceText(box.price), false, () => openBox(box.id)));
+        const button = hasNew
+            ? rowAction(priceText(box.price), false, () => openBox(box.id))
+            : rowAction("COMPLETE", true, () => undefined);
+        if (!hasNew) button.classList.add("owned");
+        row.appendChild(button);
         list.appendChild(row);
     }
 
@@ -195,18 +201,21 @@ export function buildRevealCard(reveal: Reveal): HTMLElement {
     const card = el("div", "ss-reveal-card");
 
     if (reveal.kind === "refund") {
-        setTierVars(card, "mythic");
+        const complete = reveal.reason !== "no-drop";
+        setTierVars(card, complete ? "mythic" : "legendary");
         card.appendChild(el("div", "ss-reveal-kicker", `Crate opened · ${reveal.boxName}`));
-        const badge = tierChip("mythic");
+        const badge = tierChip(complete ? "mythic" : "legendary");
         badge.className = "ss-reveal-tier";
         card.appendChild(badge);
-        card.appendChild(el("h2", "ss-reveal-title", "Collection Complete"));
+        card.appendChild(el("h2", "ss-reveal-title", complete ? "Collection Complete" : "Nothing New"));
         card.appendChild(el("div", "ss-reveal-refund", `+${formatMoney(reveal.refund ?? 0)}`));
         card.appendChild(
             el(
                 "p",
                 "ss-reveal-desc",
-                `You already own every sorting algorithm. The ${reveal.boxName} refunded ${formatMoney(reveal.refund ?? 0)}.`,
+                complete
+                    ? `You already own every sorting algorithm. The ${reveal.boxName} refunded ${formatMoney(reveal.refund ?? 0)}.`
+                    : `That roll had no unowned algorithm at or below its tier. The ${reveal.boxName} refunded ${formatMoney(reveal.refund ?? 0)} (25%). Better luck on the next crate.`,
             ),
         );
         const actions = el("div", "ss-reveal-actions");
@@ -215,39 +224,5 @@ export function buildRevealCard(reveal: Reveal): HTMLElement {
         return card;
     }
 
-    const algorithm = reveal.algorithmId ? ALGORITHM_BY_ID[reveal.algorithmId] : undefined;
-    if (!algorithm) {
-        card.appendChild(el("h2", "ss-reveal-title", "Unknown drop"));
-        const actions = el("div", "ss-reveal-actions");
-        actions.appendChild(actionButton("CONTINUE", false, () => closeReveal()));
-        card.appendChild(actions);
-        return card;
-    }
-
-    setTierVars(card, algorithm.tier);
-    card.appendChild(el("div", "ss-reveal-kicker", `Crate opened · ${reveal.boxName}`));
-    const badge = tierChip(algorithm.tier);
-    badge.className = "ss-reveal-tier";
-    card.appendChild(badge);
-    card.appendChild(el("h2", "ss-reveal-title", algorithm.name));
-    card.appendChild(el("p", "ss-reveal-desc", algorithm.description));
-
-    const stats = el("div", "ss-reveal-stats");
-    stats.appendChild(miniStat("Payout", `×${algorithm.bonus.toFixed(2)}`));
-    stats.appendChild(miniStat("Step rate", `×${algorithm.speed.toFixed(2)}`));
-    stats.appendChild(miniStat("Rarity", TIER_INFO[algorithm.tier].label));
-    card.appendChild(stats);
-
-    const actions = el("div", "ss-reveal-actions");
-    const active = state.active === algorithm.id;
-    const equip = actionButton(active ? "EQUIPPED" : "EQUIP NOW", active, () => {
-        selectAlgorithm(algorithm.id);
-        closeReveal();
-    });
-    if (active) equip.classList.add("owned");
-    actions.appendChild(equip);
-    actions.appendChild(actionButton("CONTINUE", false, () => closeReveal()));
-    card.appendChild(actions);
-
-    return card;
+    return buildCaseReveal(reveal);
 }
