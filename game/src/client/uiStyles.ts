@@ -477,6 +477,18 @@ export const UI_CSS = `
   z-index: 80;
 }
 .ss-reveal.open { display: flex; }
+/* The card's wrapper must not size itself from its content: the case reel is
+   thousands of px wide and would push the card off-screen. Absolutely
+   positioning it makes the card a normal centered child. */
+.ss-reveal-wrap {
+  position: absolute;
+  inset: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.ss-reveal-wrap > .ss-reveal-card { pointer-events: auto; }
 .ss-reveal-card {
   --tier: #22d3ee;
   --tier-soft: rgba(34, 211, 238, 0.18);

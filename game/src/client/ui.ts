@@ -182,7 +182,7 @@ function build(): void {
     const toast = el("div", "ss-toast");
 
     const reveal = el("div", "ss-reveal");
-    const revealCard = el("div");
+    const revealCard = el("div", "ss-reveal-wrap");
     reveal.appendChild(revealCard);
     reveal.addEventListener("pointerdown", (event) => {
         if (event.target === reveal) closeReveal();
