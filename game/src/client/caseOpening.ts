@@ -1,211 +1,400 @@
-import { ALGORITHMS, ALGORITHM_BY_ID } from "../shared/algorithms";
-import { LOOT_BOXES, TIER_INFO, getLootBox } from "../shared/config";
+import * as J from "jamango";
+import { LOOT_BOXES, getLootBox } from "../shared/config";
 import type { LootBoxDef } from "../shared/config";
+import { formatMoney } from "../shared/format";
+import type { AlgorithmMeta, Reveal } from "../shared/types";
 import { closeReveal, selectAlgorithm, state } from "./game";
-import type { AlgorithmMeta, AlgorithmTier, Reveal } from "../shared/types";
-import { actionButton, el, miniStat, setTierVars, tierChip } from "./uiDom";
-
-/** Number of reel slots before the winning slot, and extra slots after it. */
-const WIN_INDEX = 48;
-const TAIL_SLOTS = 10;
-
-const TIER_GLYPH: Record<AlgorithmTier, string> = {
-    common: "•",
-    rare: "◆",
-    epic: "✦",
-    legendary: "★",
-    mythic: "✷",
-};
-
-function weightedFiller(pool: AlgorithmMeta[], box: LootBoxDef | undefined): AlgorithmMeta {
-    if (pool.length === 0) return ALGORITHMS[0];
-    if (!box) return pool[Math.floor(Math.random() * pool.length)];
-
-    let total = 0;
-    for (const algorithm of pool) total += box.odds[algorithm.tier] ?? 0;
-    if (total <= 0) return pool[Math.floor(Math.random() * pool.length)];
-
-    let roll = Math.random() * total;
-    for (const algorithm of pool) {
-        roll -= box.odds[algorithm.tier] ?? 0;
-        if (roll <= 0) return algorithm;
-    }
-    return pool[pool.length - 1];
-}
-
-function reelTile(algorithm: AlgorithmMeta, winner: boolean): HTMLElement {
-    const tile = el("div", winner ? "ss-reel-tile winner" : "ss-reel-tile");
-    setTierVars(tile, algorithm.tier);
-    tile.appendChild(el("span", "ss-reel-glyph", TIER_GLYPH[algorithm.tier]));
-    tile.appendChild(el("span", "ss-reel-name", algorithm.name));
-    tile.appendChild(el("span", "ss-reel-tier", TIER_INFO[algorithm.tier].label));
-    return tile;
-}
-
-function caseResultBody(algorithm: AlgorithmMeta): HTMLElement {
-    const body = el("div", "ss-case-result");
-    const badge = tierChip(algorithm.tier);
-    badge.className = "ss-reveal-tier";
-    body.appendChild(badge);
-    body.appendChild(el("h2", "ss-reveal-title", algorithm.name));
-    body.appendChild(el("p", "ss-reveal-desc", algorithm.description));
-
-    const stats = el("div", "ss-reveal-stats");
-    stats.appendChild(miniStat("Payout", `×${algorithm.bonus.toFixed(2)}`));
-    stats.appendChild(miniStat("Step rate", `×${algorithm.speed.toFixed(2)}`));
-    stats.appendChild(miniStat("Rarity", TIER_INFO[algorithm.tier].label));
-    body.appendChild(stats);
-
-    const actions = el("div", "ss-reveal-actions");
-    const active = state.active === algorithm.id;
-    const equip = actionButton(active ? "EQUIPPED" : "EQUIP NOW", active, () => {
-        selectAlgorithm(algorithm.id);
-        closeReveal();
-    });
-    if (active) equip.classList.add("owned");
-    actions.appendChild(equip);
-    actions.appendChild(actionButton("CONTINUE", false, () => closeReveal()));
-    body.appendChild(actions);
-    return body;
-}
+import { buildResultCard, fillReel, revealAlgorithm, revealLook } from "./uiCaseFx";
+import { el, replayClass, setTierVars } from "./uiDom";
+import { crateIcon } from "./uiTier";
 
 /**
- * CS2-style crate reveal: a horizontal reel of algorithm cards that spins and
- * decelerates with the won algorithm under the center marker.
+ * Crate opening overlay. Phases (all advanced from onGameRender dt, no timers):
+ *   charge  crate pumps up and rattles. Also covers the wait for an async server reveal.
+ *   burst   crate pops with a flash, the reel slides in.
+ *   spin    reel decelerates (ease-out quart) and lands at a random spot inside the prize tile.
+ *   settle  short glide to dead center.
+ *   result  rarity-scaled burst, flash, and the result card.
+ * Skip with a tap or Esc at any time once the reveal is known.
  */
-export function buildCaseReveal(reveal: Reveal): HTMLElement {
-    const algorithm = reveal.algorithmId ? ALGORITHM_BY_ID[reveal.algorithmId] : undefined;
-    const card = el("div", "ss-reveal-card ss-case-card");
+type Phase = "charge" | "burst" | "spin" | "settle" | "result";
 
-    if (!algorithm) {
-        card.appendChild(el("h2", "ss-reveal-title", "Unknown drop"));
-        const actions = el("div", "ss-reveal-actions");
-        actions.appendChild(actionButton("CONTINUE", false, () => closeReveal()));
-        card.appendChild(actions);
-        return card;
+const WIN_INDEX = 46;
+const TAIL_TILES = 8;
+const START_C = 3;
+const CHARGE_MIN = 0.95;
+const BURST_T = 0.32;
+const SPIN_T = 5.2;
+const SPIN_T_REDUCED = 1.3;
+const SETTLE_T = 0.42;
+const REFUND_COUNT_T = 0.9;
+const PENDING_MAX = 10;
+const FAIL_GRACE = 0.4;
+
+interface Run {
+    phase: Phase;
+    t: number;
+    age: number;
+    boxId: string | null;
+    reveal: Reveal | null;
+    toastSeq: number;
+    failAt: number;
+    inner: HTMLElement;
+    title: HTMLElement;
+    crate: HTMLElement;
+    reel: HTMLElement;
+    viewport: HTMLElement;
+    track: HTMLElement;
+    marker: HTMLElement;
+    hint: HTMLElement;
+    slot: HTMLElement;
+    tiles: HTMLElement[];
+    c0: number;
+    c1: number;
+    tickIdx: number;
+    tickFlip: boolean;
+    hot: HTMLElement | null;
+    first: number;
+    stride: number;
+    viewW: number;
+    innerW: number;
+    spinT: number;
+    refundEl: HTMLElement | null;
+    refundShown: number;
+    equip: HTMLButtonElement | null;
+    equipped: HTMLButtonElement | null;
+    activeShown: boolean | null;
+}
+
+let host: HTMLElement | null = null;
+let scroller: HTMLElement | null = null;
+let flash: HTMLElement | null = null;
+let run: Run | null = null;
+let lastRevealSeq = -1;
+let lastTickSound = 0;
+
+// ---------- optional audio (assets.ts currently has no audio; these no-op until added) ----------
+
+function findSound(names: string[]): string | null {
+    const audio = ((J as unknown as { assets?: { audio?: Record<string, { id?: string }> } }).assets?.audio ??
+        {}) as Record<string, { id?: string }>;
+    for (const name of names) if (audio[name]?.id) return audio[name].id as string;
+    return null;
+}
+
+function playSound(names: string[], volume: number, detune = 0): void {
+    const id = findSound(names);
+    if (id) J.playSound(id, { volume, detune });
+}
+
+// ---------- setup ----------
+
+export function initCaseOverlay(root: HTMLElement): void {
+    host = el("div", "ss-case");
+    flash = el("div", "ss-case-flash");
+    scroller = el("div", "ss-case-scroll");
+    host.append(flash, scroller);
+    host.addEventListener("pointerdown", onBackdrop);
+    root.appendChild(host);
+    run = null;
+    // Pick up a reveal that is already showing (hot reload), otherwise wait for the next one.
+    lastRevealSeq = state.ui.reveal ? -1 : state.ui.revealSeq;
+}
+
+function onBackdrop(event: PointerEvent): void {
+    if (!run) return;
+    event.preventDefault();
+    if (run.phase === "result") {
+        if (event.target === host || event.target === scroller) closeRun();
+        return;
     }
+    skip(run);
+}
 
-    setTierVars(card, algorithm.tier);
-    const box = reveal.boxId ? getLootBox(reveal.boxId) : LOOT_BOXES.find((b) => b.name === reveal.boxName);
-    const pool = box ? ALGORITHMS.filter((a) => (box.odds[a.tier] ?? 0) > 0) : ALGORITHMS;
+function findBox(boxId: string | null, reveal: Reveal | null): LootBoxDef | undefined {
+    const id = boxId ?? reveal?.boxId;
+    if (id) return getLootBox(id);
+    return reveal ? LOOT_BOXES.find((box) => box.name === reveal.boxName) : undefined;
+}
 
-    card.appendChild(el("div", "ss-reveal-kicker", `Opening · ${reveal.boxName}`));
+function prefersReducedMotion(): boolean {
+    // `window` is undefined in Jamango scripts; guard every access.
+    if (typeof window === "undefined" || !window || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function startRun(boxId: string | null, reveal: Reveal | null): void {
+    if (!host || !scroller) return;
+    const box = findBox(boxId, reveal);
+    const inner = el("div", "ss-case-inner");
+    if (box) setTierVars(inner, box.tier);
+
+    const title = el("div", "ss-case-title", `Opening ${box?.name ?? reveal?.boxName ?? "crate"}…`);
+    const stage = el("div", "ss-case-stage");
+    const crate = el("div", "ss-bigcrate charge");
+    const art = el("div", "ss-bigcrate-art");
+    art.appendChild(el("span", undefined, box ? crateIcon(box as LootBoxDef & { icon?: unknown }) : "📦"));
+    crate.append(el("div", "ss-bigcrate-glow"), art);
 
     const reel = el("div", "ss-reel");
     const viewport = el("div", "ss-reel-viewport");
     const track = el("div", "ss-reel-track");
-    track.style.setProperty("--reel-end", "0px");
-
-    const total = WIN_INDEX + 1 + TAIL_SLOTS;
-    for (let i = 0; i < total; i++) {
-        const isWinner = i === WIN_INDEX;
-        track.appendChild(reelTile(isWinner ? algorithm : weightedFiller(pool, box), isWinner));
-    }
-
     viewport.appendChild(track);
-    reel.appendChild(viewport);
-    reel.appendChild(el("div", "ss-reel-fade left"));
-    reel.appendChild(el("div", "ss-reel-fade right"));
     const marker = el("div", "ss-reel-marker");
-    marker.appendChild(el("span", "ss-reel-marker-cap top"));
-    marker.appendChild(el("span", "ss-reel-marker-cap bottom"));
-    reel.appendChild(marker);
-    reel.appendChild(el("div", "ss-reel-skip", "CLICK TO SKIP"));
-    card.appendChild(reel);
+    reel.append(viewport, el("div", "ss-reel-fade left"), el("div", "ss-reel-fade right"), marker);
+    stage.append(crate, reel);
 
-    card.appendChild(caseResultBody(algorithm));
-    card.dataset.winIndex = String(WIN_INDEX);
-    return card;
-}
+    const hint = el("div", "ss-case-hint", reveal ? "Tap or Esc to skip" : "Opening…");
+    const slot = el("div", "ss-case-slot");
+    inner.append(title, stage, hint, slot);
+    scroller.replaceChildren(inner);
+    host.classList.add("open");
+    host.parentElement?.classList.add("ss-case-open");
+    J.setPointerLock("unlocked");
 
-function finishReel(card: HTMLElement, track: HTMLElement): void {
-    track.style.transform = "translate3d(var(--reel-end), 0, 0)";
-    track.classList.remove("spinning");
-    card.classList.add("revealed");
-}
-
-const SPIN_MS = 4800;
-const SPIN_MS_REDUCED = 1100;
-const SPIN_EASE = "cubic-bezier(0.12, 0.82, 0.1, 1)";
-
-/** Positions the reel and starts the spin once the card is in the DOM. */
-export function startCaseReveal(card: HTMLElement): void {
-    const track = card.querySelector<HTMLElement>(".ss-reel-track");
-    const reel = card.querySelector<HTMLElement>(".ss-reel");
-    const viewport = card.querySelector<HTMLElement>(".ss-reel-viewport");
-    if (!track || !viewport) return;
-
-    const winIndex = Number(card.dataset.winIndex ?? "0");
-    const winner = track.children[winIndex] as HTMLElement | undefined;
-    if (!winner) return;
-
-    // Layout px via offsets (not rects) so ancestor transforms such as the
-    // card's pop-in scale can't skew the measurement, and the track's own
-    // padding is included automatically.
-    track.style.transform = "translate3d(0, 0, 0)";
-    void track.offsetWidth;
-
-    let viewportW = viewport.clientWidth;
-    let winnerCenter = winner.offsetLeft + winner.offsetWidth / 2;
-    // Safety net: if the reel has not been laid out yet, offsets collapse to 0.
-    if (!(winnerCenter > 0)) {
-        const tile = track.firstElementChild as HTMLElement | null;
-        const tileW = tile?.offsetWidth || 104;
-        const view = card.ownerDocument.defaultView;
-        const gap = view ? parseFloat(view.getComputedStyle(track).columnGap || "0") || 10 : 10;
-        winnerCenter = winIndex * (tileW + gap) + tileW / 2;
-    }
-    if (!(viewportW > 0)) viewportW = card.clientWidth || 600;
-    const end = viewportW / 2 - winnerCenter;
-    track.style.setProperty("--reel-end", `${end}px`);
-
-    let done = false;
-    const finish = (): void => {
-        if (done) return;
-        done = true;
-        finishReel(card, track);
+    const reduced = prefersReducedMotion();
+    run = {
+        phase: "charge",
+        t: 0,
+        age: 0,
+        boxId: box?.id ?? boxId,
+        reveal,
+        toastSeq: state.ui.toastSeq,
+        failAt: -1,
+        inner,
+        title,
+        crate,
+        reel,
+        viewport,
+        track,
+        marker,
+        hint,
+        slot,
+        tiles: [],
+        c0: START_C,
+        c1: WIN_INDEX,
+        tickIdx: -1,
+        tickFlip: false,
+        hot: null,
+        first: 0,
+        stride: 1,
+        viewW: 0,
+        innerW: -1,
+        spinT: reduced ? SPIN_T_REDUCED : SPIN_T,
+        refundEl: null,
+        refundShown: -1,
+        equip: null,
+        equipped: null,
+        activeShown: null,
     };
+}
 
-    reel?.addEventListener("pointerdown", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        skip();
-    });
+/** Hides the overlay without touching game state. */
+function teardown(): void {
+    if (host) host.classList.remove("open", "quake");
+    host?.parentElement?.classList.remove("ss-case-open");
+    scroller?.replaceChildren();
+    run = null;
+}
 
-    // Web Animations API: does not depend on the stylesheet's @keyframes and
-    // keeps working if CSS animations are suppressed by the host.
-    const view = card.ownerDocument.defaultView;
-    const reduced =
-        !!view &&
-        typeof view.matchMedia === "function" &&
-        view.matchMedia("(prefers-reduced-motion: reduce)").matches;
+/** User dismissed the overlay: also clear the game's reveal. */
+function closeRun(): void {
+    teardown();
+    if (state.ui.reveal) closeReveal();
+}
 
-    let animation: Animation | null = null;
-    if (typeof track.animate === "function") {
-        animation = track.animate(
-            [
-                { transform: "translate3d(0, 0, 0)" },
-                { transform: `translate3d(${end}px, 0, 0)` },
-            ],
-            {
-                duration: reduced ? SPIN_MS_REDUCED : SPIN_MS,
-                easing: SPIN_EASE,
-                fill: "forwards",
-            },
-        );
-        animation.finished.then(finish, finish);
-    } else {
-        track.classList.add("spinning");
-        track.addEventListener("animationend", finish, { once: true });
+// ---------- reel ----------
+
+function buildReel(r: Run): void {
+    if (r.tiles.length > 0 || !r.reveal) return;
+    r.tiles = fillReel(r.track, r.reveal, findBox(r.boxId, r.reveal), WIN_INDEX, WIN_INDEX + 1 + TAIL_TILES);
+    r.c1 = WIN_INDEX + (Math.random() * 2 - 1) * 0.36;
+}
+
+function measure(r: Run): void {
+    const a = r.tiles[0];
+    const b = r.tiles[1];
+    if (!a || !b) return;
+    r.first = a.offsetLeft + a.offsetWidth / 2;
+    r.stride = b.offsetLeft - a.offsetLeft || a.offsetWidth + 10 || 120;
+    r.viewW = r.viewport.clientWidth || 600;
+    r.innerW = r.viewport.clientWidth;
+}
+
+function applyReel(r: Run, c: number): void {
+    if (r.viewport.clientWidth !== r.innerW) measure(r);
+    const x = r.viewW / 2 - (r.first + c * r.stride);
+    r.track.style.transform = `translate3d(${x.toFixed(1)}px,0,0)`;
+    const idx = Math.round(c);
+    if (idx === r.tickIdx) return;
+    r.tickIdx = idx;
+    r.hot?.classList.remove("hot");
+    r.hot = r.tiles[idx] ?? null;
+    r.hot?.classList.add("hot");
+    // Alternating animation names restart the marker flick without a forced reflow.
+    r.tickFlip = !r.tickFlip;
+    r.marker.classList.toggle("tick-a", r.tickFlip);
+    r.marker.classList.toggle("tick-b", !r.tickFlip);
+    if (r.phase === "spin" && r.age - lastTickSound > 0.045) {
+        lastTickSound = r.age;
+        playSound(["ReelTick", "Tick", "Click"], 0.25);
     }
+}
 
-    function skip(): void {
-        if (done) return;
-        if (animation) {
-            animation.finish();
-            finish();
-        } else {
-            finish();
+const easeOutQuart = (u: number): number => 1 - Math.pow(1 - u, 4);
+const easeInOutCubic = (u: number): number => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+
+// ---------- phases ----------
+
+function enterBurst(r: Run): void {
+    r.phase = "burst";
+    r.t = 0;
+    buildReel(r);
+    r.crate.classList.remove("charge");
+    r.crate.classList.add("pop");
+    r.reel.classList.add("in");
+    r.hint.textContent = "Tap or Esc to skip";
+    fireFlash(0.45);
+    measure(r);
+    applyReel(r, r.c0);
+}
+
+function enterResult(r: Run): void {
+    if (!r.reveal || !host) return;
+    r.phase = "result";
+    r.t = 0;
+    applyReel(r, WIN_INDEX);
+    r.reel.classList.add("done");
+    r.tiles[WIN_INDEX]?.classList.add("won");
+    r.hint.classList.add("gone");
+
+    const look = revealLook(r.reveal);
+    const parts = buildResultCard(r.reveal, equipAndClose, closeRun);
+    if (parts.rays) r.slot.replaceChildren(parts.rays, parts.card);
+    else r.slot.replaceChildren(parts.card);
+    r.refundEl = parts.refundValue;
+    r.equip = parts.equip;
+    r.equipped = parts.equipped;
+    r.activeShown = null;
+    r.title.textContent = r.reveal.kind === "refund" ? r.reveal.boxName : "You got…";
+    fireFlash(0.25 + look.level * 0.16);
+    if (look.level >= 3) replayClass(host, "quake");
+    playSound(["CrateReveal", "Reveal", "Win"], 0.5, look.level * 150);
+}
+
+function equipAndClose(algorithm: AlgorithmMeta): void {
+    if (state.active !== algorithm.id) selectAlgorithm(algorithm.id);
+    closeRun();
+}
+
+function fireFlash(strength: number): void {
+    if (!flash) return;
+    flash.style.setProperty("--flash", Math.min(0.9, strength).toFixed(2));
+    replayClass(flash, "go");
+}
+
+function skip(r: Run): void {
+    if (!r.reveal || r.phase === "result") return;
+    if (r.phase === "charge") enterBurst(r);
+    enterResult(r);
+}
+
+function tickCharge(r: Run): void {
+    if (r.reveal) {
+        if (r.t >= (prefersReducedMotion() ? 0.3 : CHARGE_MIN)) enterBurst(r);
+        return;
+    }
+    // Waiting on a server reveal: bail out if the request clearly failed or timed out.
+    if (r.failAt < 0 && state.ui.toastSeq !== r.toastSeq && state.ui.toast) r.failAt = r.age;
+    if ((r.failAt >= 0 && r.age - r.failAt > FAIL_GRACE) || r.age > PENDING_MAX) {
+        closeRun();
+    }
+}
+
+function tickResult(r: Run): void {
+    if (r.refundEl && r.reveal) {
+        const target = Math.max(0, r.reveal.refund ?? 0);
+        const value = Math.round(target * easeOutQuart(Math.min(1, r.t / REFUND_COUNT_T)));
+        if (value !== r.refundShown) {
+            r.refundShown = value;
+            r.refundEl.textContent = `+${formatMoney(value)}`;
         }
     }
+    const algorithm = r.reveal ? revealAlgorithm(r.reveal) : undefined;
+    if (algorithm && r.equip && r.equipped) {
+        const active = state.active === algorithm.id;
+        if (active !== r.activeShown) {
+            r.activeShown = active;
+            r.equip.classList.toggle("ss-hidden", active);
+            r.equipped.classList.toggle("ss-hidden", !active);
+        }
+    }
+}
+
+function advance(r: Run, dt: number): void {
+    r.t += dt;
+    r.age += dt;
+    if (r.phase === "charge") {
+        tickCharge(r);
+    } else if (r.phase === "burst") {
+        if (r.t >= BURST_T) {
+            r.phase = "spin";
+            r.t = 0;
+        }
+    } else if (r.phase === "spin") {
+        const u = Math.min(1, r.t / r.spinT);
+        applyReel(r, r.c0 + (r.c1 - r.c0) * easeOutQuart(u));
+        if (u >= 1) {
+            r.phase = "settle";
+            r.t = 0;
+        }
+    } else if (r.phase === "settle") {
+        const u = Math.min(1, r.t / SETTLE_T);
+        applyReel(r, r.c1 + (WIN_INDEX - r.c1) * easeInOutCubic(u));
+        if (u >= 1) enterResult(r);
+    } else {
+        tickResult(r);
+    }
+}
+
+// ---------- public API ----------
+
+/** Opens the overlay in its charge phase before the reveal exists (request in flight). */
+export function startCasePending(boxId: string): void {
+    if (run) return;
+    startRun(boxId, null);
+}
+
+export function isCaseBusy(): boolean {
+    return run !== null;
+}
+
+/** Esc: skip while spinning, close on the result. Returns true when consumed. */
+export function caseEscape(): boolean {
+    if (!run) return false;
+    if (run.phase === "result") closeRun();
+    else skip(run);
+    return true;
+}
+
+export function syncCase(dt: number): void {
+    if (!host) return;
+    const seq = state.ui.revealSeq;
+    if (seq !== lastRevealSeq) {
+        lastRevealSeq = seq;
+        const reveal = state.ui.reveal;
+        if (reveal) {
+            if (run && !run.reveal) {
+                run.reveal = reveal;
+                run.hint.textContent = "Tap or Esc to skip";
+            } else {
+                if (run) teardown();
+                startRun(reveal.boxId ?? null, reveal);
+            }
+        } else if (run && run.reveal) {
+            // Reveal was cleared elsewhere: drop the overlay too.
+            teardown();
+        }
+    }
+    if (run) advance(run, dt);
 }

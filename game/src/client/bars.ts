@@ -1,83 +1,187 @@
 import { formatMoneyShort } from "../shared/format";
-import { isFlashing, perBarReward, state } from "./game";
-import { sidePanelInset } from "./layout";
+import { isFlashing, state } from "./game";
+import { roundPerBar } from "./round";
+import { BANNER_FRACTION, barArea } from "./layout";
+import { drawBackdrop } from "./uiCanvasBg";
 
-interface BackgroundCache {
-    w: number;
-    h: number;
-    bg: CanvasGradient;
-    glowA: CanvasGradient;
-    glowB: CanvasGradient;
+/**
+ * Cartoon bar board: candy-rainbow bars with ink outlines and offset shadows. Bars light up
+ * and squash-and-stretch when they lock into place. No shadowBlur anywhere (too slow on
+ * Chromebooks); depth comes from offset fills and strokes.
+ */
+const INK = "#1b1036";
+const SHADOW = "rgba(27, 16, 54, 0.45)";
+const SHINE = "rgba(255, 255, 255, 0.45)";
+const FONT = "Fredoka, Quicksand, 'Segoe UI', sans-serif";
+const POP_T = 0.45;
+const LABEL_T = 0.9;
+const CONFETTI = 26;
+const CONFETTI_COLORS = ["#ff5fa2", "#ffd23f", "#7dff8f", "#4cc9ff", "#c38bff", "#ffffff"];
+
+interface Palette {
+    n: number;
+    candy: string[];
+    dull: string[];
 }
 
-let cache: BackgroundCache | null = null;
+const palette: Palette = { n: -1, candy: [], dull: [] };
 
-const GRADIENT_STOPS: Array<[number, number, number, number]> = [
-    [0, 34, 211, 238],
-    [0.25, 59, 130, 246],
-    [0.5, 139, 92, 246],
-    [0.75, 217, 70, 239],
-    [1, 251, 113, 133],
-];
-
-function gradientColor(t: number): string {
-    const clamped = Math.max(0, Math.min(1, t));
-    let left = GRADIENT_STOPS[0];
-    let right = GRADIENT_STOPS[GRADIENT_STOPS.length - 1];
-    for (let i = 0; i < GRADIENT_STOPS.length - 1; i++) {
-        if (clamped >= GRADIENT_STOPS[i][0] && clamped <= GRADIENT_STOPS[i + 1][0]) {
-            left = GRADIENT_STOPS[i];
-            right = GRADIENT_STOPS[i + 1];
-            break;
-        }
+/** Rainbow by value (pink → red → yellow → green → blue → purple), so a sorted row is a rainbow. */
+function ensurePalette(n: number): void {
+    if (palette.n === n) return;
+    palette.n = n;
+    palette.candy = [];
+    palette.dull = [];
+    for (let v = 1; v <= n; v++) {
+        const t = n <= 1 ? 0 : (v - 1) / (n - 1);
+        const hue = Math.round((330 + t * 300) % 360);
+        palette.candy.push(`hsl(${hue}, 95%, 61%)`);
+        palette.dull.push(`hsl(${hue}, 62%, 71%)`);
     }
-    const span = Math.max(0.0001, right[0] - left[0]);
-    const f = (clamped - left[0]) / span;
-    const r = Math.round(left[1] + (right[1] - left[1]) * f);
-    const g = Math.round(left[2] + (right[2] - left[2]) * f);
-    const b = Math.round(left[3] + (right[3] - left[3]) * f);
-    return `rgb(${r}, ${g}, ${b})`;
 }
 
-function ensureBackground(ctx: CanvasRenderingContext2D, w: number, h: number): BackgroundCache {
-    if (cache && cache.w === w && cache.h === h) return cache;
-
-    const bg = ctx.createLinearGradient(0, 0, 0, h);
-    bg.addColorStop(0, "#060a16");
-    bg.addColorStop(0.55, "#0a1224");
-    bg.addColorStop(1, "#0e1730");
-
-    const glowA = ctx.createRadialGradient(w * 0.15, h * 0.12, 0, w * 0.15, h * 0.12, w * 0.7);
-    glowA.addColorStop(0, "rgba(56, 189, 248, 0.16)");
-    glowA.addColorStop(0.5, "rgba(99, 102, 241, 0.05)");
-    glowA.addColorStop(1, "rgba(0, 0, 0, 0)");
-
-    const glowB = ctx.createRadialGradient(w * 0.9, h * 0.85, 0, w * 0.9, h * 0.85, w * 0.65);
-    glowB.addColorStop(0, "rgba(236, 72, 153, 0.12)");
-    glowB.addColorStop(0.55, "rgba(168, 85, 247, 0.04)");
-    glowB.addColorStop(1, "rgba(0, 0, 0, 0)");
-
-    cache = { w, h, bg, glowA, glowB };
-    return cache;
+function roundTop(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+    const radius = Math.max(0, Math.min(r, w / 2, h));
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x, y + radius);
+    ctx.arcTo(x, y, x + radius, y, radius);
+    ctx.lineTo(x + w - radius, y);
+    ctx.arcTo(x + w, y, x + w, y + radius, radius);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
 }
 
-function barPath(
+/** Squash then stretch then settle, for e in [0, 1]. Returns the vertical scale. */
+function squash(e: number): number {
+    const k = 1 - e;
+    return 1 - 0.32 * Math.cos(e * Math.PI * 3) * k * k;
+}
+
+function easeOutElastic(u: number): number {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    return Math.pow(2, -10 * u) * Math.sin((u * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1;
+}
+
+function hash(i: number, seed: number): number {
+    const s = Math.sin(i * 12.9898 + seed * 78.233) * 43758.5453;
+    return s - Math.floor(s);
+}
+
+function drawBar(
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
-    width: number,
-    height: number,
-    radius: number,
+    w: number,
+    h: number,
+    r: number,
+    fill: string,
+    lw: number,
+    shine: boolean,
 ): void {
-    const r = Math.max(0, Math.min(radius, width / 2, height / 2));
-    ctx.beginPath();
-    ctx.moveTo(x, y + height);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.lineTo(x + width - r, y);
-    ctx.quadraticCurveTo(x + width, y, x + width, y + r);
-    ctx.lineTo(x + width, y + height);
-    ctx.closePath();
+    if (lw > 0) {
+        ctx.fillStyle = SHADOW;
+        roundTop(ctx, x + 3, y + 3, w, h - 3, r);
+        ctx.fill();
+    }
+    ctx.fillStyle = fill;
+    roundTop(ctx, x, y, w, h, r);
+    ctx.fill();
+    if (lw > 0) {
+        ctx.lineWidth = lw;
+        ctx.strokeStyle = INK;
+        ctx.stroke();
+    }
+    if (shine && w >= 9 && h > 14) {
+        ctx.fillStyle = SHINE;
+        const sw = Math.max(2, w * 0.18);
+        roundTop(ctx, x + w * 0.2, y + lw + 3, sw, h - lw - 9, sw / 2);
+        ctx.fill();
+    }
+}
+
+function outlinedText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, fill: string, lw: number): void {
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = INK;
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = fill;
+    ctx.fillText(text, x, y);
+}
+
+function drawBanner(ctx: CanvasRenderingContext2D, cx: number, cy: number, areaW: number, time: number): void {
+    const c = state.celebrate;
+    const lastStart = (state.n - 1) * c.stagger;
+    const fadeStart = lastStart + c.hold - 0.35;
+    const fadeOut = fadeStart > 0 ? Math.max(0, 1 - (c.t - fadeStart) / 0.35) : 1;
+    if (fadeOut <= 0.01) return;
+    const scale = easeOutElastic(Math.min(1, c.t / 0.6));
+    const size = Math.min(80, Math.max(36, areaW * 0.085));
+
+    ctx.save();
+    ctx.globalAlpha = fadeOut;
+    ctx.translate(cx, cy);
+    ctx.rotate(-0.05 + Math.sin(time * 4) * 0.025);
+    ctx.scale(scale, scale);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.font = `700 ${size}px ${FONT}`;
+    ctx.fillStyle = INK;
+    ctx.fillText("SORTED!", 0, size * 0.1);
+    outlinedText(ctx, "SORTED!", 0, 0, "#ffd23f", size * 0.16);
+
+    const sub = size * 0.5;
+    ctx.font = `700 ${sub}px ${FONT}`;
+    ctx.fillStyle = INK;
+    ctx.fillText(`+${formatMoneyShort(c.total)}`, 0, size * 0.88 + sub * 0.1);
+    outlinedText(ctx, `+${formatMoneyShort(c.total)}`, 0, size * 0.88, "#8dff9c", sub * 0.2);
+    if (c.bonus > 0) {
+        ctx.font = `700 ${Math.max(12, size * 0.2)}px ${FONT}`;
+        outlinedText(ctx, `incl. ${formatMoneyShort(c.bonus)} solve bonus`, 0, size * 1.38, "#ffffff", 4);
+    }
+    ctx.restore();
+}
+
+function drawConfetti(ctx: CanvasRenderingContext2D, left: number, top: number, w: number, h: number): void {
+    const c = state.celebrate;
+    // Round id, not totalRounds: the server confirms the round mid-celebration, and a
+    // changing seed would make every confetti piece jump.
+    const seed = state.round ? state.round.id : 0;
+    const lastStart = (state.n - 1) * c.stagger;
+    const fade = Math.max(0, Math.min(1, (lastStart + c.hold - c.t) / 0.4));
+    if (fade <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = fade;
+    for (let i = 0; i < CONFETTI; i++) {
+        const r1 = hash(i, seed);
+        const r2 = hash(i + 101, seed);
+        const t = c.t - r2 * 0.25;
+        if (t <= 0) continue;
+        const x = left + r1 * w + Math.sin(t * 5 + i) * 14;
+        const y = top - 10 + t * (120 + r2 * 160) + t * t * 120;
+        if (y > top + h) continue;
+        const flip = Math.abs(Math.cos(t * (6 + r1 * 6)));
+        ctx.fillStyle = CONFETTI_COLORS[i % CONFETTI_COLORS.length];
+        ctx.fillRect(x - 5 * flip, y, 10 * flip + 1, 6);
+    }
+    ctx.restore();
+}
+
+/** Shown on the empty board until the first server snapshot arrives. */
+function drawConnecting(ctx: CanvasRenderingContext2D, cx: number, cy: number, time: number): void {
+    const dots = ".".repeat(1 + (Math.floor(time * 2.5) % 3));
+    ctx.save();
+    ctx.translate(cx, cy + Math.sin(time * 3) * 6);
+    ctx.rotate(Math.sin(time * 2) * 0.03);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.font = `700 34px ${FONT}`;
+    outlinedText(ctx, "Connecting" + dots, 0, 0, "#ffd23f", 6);
+    ctx.font = `700 15px ${FONT}`;
+    outlinedText(ctx, "loading your bars from the server", 0, 34, "#ffffff", 4);
+    ctx.restore();
 }
 
 export function renderBars(
@@ -85,180 +189,98 @@ export function renderBars(
     width: number,
     height: number,
     _dt: number,
-    _time: number,
+    time: number,
 ): void {
     if (!state.ready) return;
-
-    const compact = width < 720;
-    const left = compact ? 10 : 18;
-    const rightInset = sidePanelInset(width);
-    const top = compact ? 70 : 78;
-    const bottom = compact ? 16 : 22;
-    const areaRight = Math.max(left + 40, width - rightInset - left);
-    const areaW = Math.max(40, areaRight - left);
-    const areaH = Math.max(60, height - top - bottom);
-    const baseline = top + areaH;
-
-    const bg = ensureBackground(ctx, width, height);
-    ctx.fillStyle = bg.bg;
-    ctx.fillRect(0, 0, width, height);
-    ctx.fillStyle = bg.glowA;
-    ctx.fillRect(0, 0, width, height);
-    ctx.fillStyle = bg.glowB;
-    ctx.fillRect(0, 0, width, height);
+    const area = barArea(width, height);
+    drawBackdrop(ctx, width, height, area);
+    if (!state.synced) {
+        drawConnecting(ctx, area.left + area.width / 2, area.top + area.height * 0.45, time);
+        return;
+    }
 
     const n = state.n;
     if (n <= 0 || state.bars.length !== n) return;
+    ensurePalette(n);
 
-    const slot = areaW / n;
-    const gap = Math.max(1, Math.min(6, slot * 0.16));
+    const { left, top, baseline } = area;
+    const slot = area.width / n;
+    const gap = Math.max(1, Math.min(8, slot * 0.2));
     const barW = Math.max(1, slot - gap);
-    const maxBarH = areaH * 0.9;
-    const minBarH = 3;
-    const radius = Math.min(6, barW * 0.36);
+    const maxBarH = area.height * 0.9;
+    const minBarH = 6;
+    const lw = slot >= 14 ? 2.5 : slot >= 8 ? 1.5 : 0;
+    const radius = Math.min(10, barW * 0.4);
+    const celebrating = state.phase === "celebrate";
+    const c = state.celebrate;
+    const showLabels = slot >= 24;
+    const highlightOn = state.highlightTtl > 0;
+    // The round's own algorithm sets its payout (an algorithm switch only applies from its new round).
+    const perBar = formatMoneyShort(celebrating ? c.perBar : roundPerBar());
+    const numberFont = `700 ${Math.round(Math.min(14, Math.max(10, barW * 0.42)))}px ${FONT}`;
 
-    // Faint vertical lanes behind the bars.
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.065)";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([2, 7]);
-    ctx.beginPath();
-    for (let i = 0; i <= n; i++) {
-        const x = Math.round(left + i * slot) + 0.5;
-        ctx.moveTo(x, top);
-        ctx.lineTo(x, baseline);
-    }
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.3)";
-    ctx.beginPath();
-    ctx.moveTo(left, baseline + 0.5);
-    ctx.lineTo(left + areaW, baseline + 0.5);
-    ctx.stroke();
-
-    const celebration = state.celebrate;
-    const showPayoutLabels = slot >= 30;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.lineJoin = "round";
 
     for (let i = 0; i < n; i++) {
         const value = state.bars[i];
-        const t = n <= 1 ? 0 : (value - 1) / (n - 1);
         const barH = minBarH + (value / n) * (maxBarH - minBarH);
-        const x = left + i * slot + gap / 2;
-        const y = baseline - barH;
-        const flashing = isFlashing(i);
-        const active = state.highlightTtl > 0 && state.highlight.includes(i);
+        const cx = left + i * slot + slot / 2;
+        const locked = celebrating || state.paidBars[i] === true;
+        const active = highlightOn && state.highlight.includes(i);
+        const flashing = celebrating && isFlashing(i);
 
-        if (flashing || active) {
-            ctx.save();
-            ctx.shadowColor = flashing ? "rgba(255, 255, 255, 0.9)" : "rgba(186, 230, 253, 0.75)";
-            ctx.shadowBlur = flashing ? 18 : 11;
-            ctx.fillStyle = flashing ? "#ffffff" : "#f8fbff";
-            barPath(ctx, x, y, barW, barH, radius);
+        // Pop on lock (sorting) or on the celebration wave (celebrate).
+        let e = -1;
+        if (celebrating) {
+            const start = c.flashStarts[i];
+            if (start >= 0) e = (c.t - start) / POP_T;
+        } else if (state.lockFx[i] >= 0) {
+            e = (state.time - state.lockFx[i]) / POP_T;
+        }
+        const popping = e >= 0 && e < 1;
+        const sy = popping ? squash(e) : 1;
+        const sx = popping ? Math.min(slot / barW, 1 + (1 - sy) * 0.6) : 1;
+        const w = barW * sx;
+        const h = barH * sy;
+        const x = cx - w / 2;
+        const y = baseline - h;
+
+        const fill = flashing || active ? "#ffffff" : locked ? palette.candy[value - 1] : palette.dull[value - 1];
+        drawBar(ctx, x, y, w, h, radius, fill ?? "#ffffff", lw, locked && !flashing);
+
+        if (popping && e < 0.35 && !flashing) {
+            ctx.globalAlpha = 1 - e / 0.35;
+            ctx.fillStyle = "#ffffff";
+            roundTop(ctx, x, y, w, h, radius);
             ctx.fill();
-            ctx.restore();
-        } else {
-            ctx.fillStyle = gradientColor(t);
-
-            if (state.phase === "celebrate") {
-                ctx.save();
-                ctx.shadowColor = "rgba(99, 102, 241, 0.45)";
-                ctx.shadowBlur = 8;
-                barPath(ctx, x, y, barW, barH, radius);
-                ctx.fill();
-                ctx.restore();
-            } else {
-                barPath(ctx, x, y, barW, barH, radius);
-                ctx.fill();
-            }
-
-            if (barW > 5) {
-                ctx.fillStyle = "rgba(255, 255, 255, 0.18)";
-                ctx.fillRect(x + barW * 0.16, y + 2, barW * 0.68, Math.min(2, barH * 0.1));
-            }
+            ctx.globalAlpha = 1;
         }
 
-        if (barW >= 19) {
-            ctx.fillStyle = "rgba(5, 10, 22, 0.72)";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "alphabetic";
-            ctx.font = `800 ${Math.min(11, Math.max(9, barW * 0.5))}px Quicksand, 'Segoe UI', sans-serif`;
-            ctx.fillText(String(value), x + barW / 2, baseline - 5);
+        if (barW >= 22) {
+            ctx.font = numberFont;
+            outlinedText(ctx, String(value), cx, baseline - 6, "#ffffff", 3);
         }
 
-        // Floating +$ labels above bars during the celebration, like a payout readout.
-        const flashStart = celebration.flashStarts[i];
-        if (state.phase === "celebrate" && showPayoutLabels && flashStart >= 0) {
-            const elapsed = celebration.t - flashStart;
-            const alpha = Math.max(0, Math.min(1, elapsed * 5));
-            if (alpha > 0.02) {
-                ctx.save();
-                ctx.globalAlpha = alpha;
-                ctx.fillStyle = "rgba(134, 239, 172, 0.95)";
-                ctx.textAlign = "center";
-                ctx.textBaseline = "alphabetic";
-                ctx.font = "800 10px Quicksand, 'Segoe UI', sans-serif";
-                ctx.fillText(`+${formatMoneyShort(celebration.perBar)}`, x + barW / 2, Math.max(top + 12, y - 6));
-                ctx.restore();
-            }
-        }
-
-        // Bars pay out the moment they lock into place, so pop the same label during sorting.
-        const lockTime = state.lockFx[i];
-        if (state.phase === "sorting" && showPayoutLabels && lockTime >= 0) {
-            const elapsed = state.time - lockTime;
-            if (elapsed >= 0 && elapsed <= 0.9) {
-                const alpha = Math.max(0, Math.min(1, Math.min(elapsed * 6, (0.9 - elapsed) * 4)));
+        // Floating "+$" over bars that just paid.
+        if (showLabels && e >= 0) {
+            const elapsed = e * POP_T;
+            if (elapsed <= LABEL_T) {
+                const alpha = Math.max(0, Math.min(1, Math.min(elapsed * 8, (LABEL_T - elapsed) * 4)));
                 if (alpha > 0.02) {
-                    ctx.save();
+                    const pop = 1 + 0.35 * Math.max(0, 1 - elapsed * 6);
                     ctx.globalAlpha = alpha;
-                    ctx.fillStyle = "rgba(134, 239, 172, 0.95)";
-                    ctx.textAlign = "center";
-                    ctx.textBaseline = "alphabetic";
-                    ctx.font = "800 10px Quicksand, 'Segoe UI', sans-serif";
-                    ctx.fillText(
-                        `+${formatMoneyShort(perBarReward())}`,
-                        x + barW / 2,
-                        Math.max(top + 12, y - 6 - elapsed * 16),
-                    );
-                    ctx.restore();
+                    ctx.font = `700 ${Math.round(13 * pop)}px ${FONT}`;
+                    outlinedText(ctx, `+${perBar}`, cx, Math.max(top + 14, y - 8 - elapsed * 26), "#8dff9c", 4);
+                    ctx.globalAlpha = 1;
                 }
             }
         }
     }
 
-    if (state.phase === "celebrate") {
-        const lastStart = (n - 1) * celebration.stagger;
-        const fadeStart = lastStart + celebration.hold - 0.4;
-        const fadeOut = fadeStart > 0 ? Math.max(0, 1 - (celebration.t - fadeStart) / 0.4) : 1;
-        const fadeIn = Math.min(1, celebration.t * 4);
-        const alpha = Math.max(0, Math.min(1, fadeIn * fadeOut));
-        if (alpha > 0.01) {
-            const cx = left + areaW / 2;
-            const cy = top + areaH * 0.22;
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.shadowColor = "rgba(125, 211, 252, 0.9)";
-            ctx.shadowBlur = 26;
-            ctx.fillStyle = "#ffffff";
-            ctx.font = `900 ${Math.min(72, Math.max(34, areaW * 0.075))}px Quicksand, 'Segoe UI', sans-serif`;
-            ctx.fillText("SORTED!", cx, cy);
-            ctx.shadowColor = "rgba(251, 191, 36, 0.8)";
-            ctx.shadowBlur = 18;
-            ctx.fillStyle = "#fde68a";
-            ctx.font = `800 ${Math.min(28, Math.max(17, areaW * 0.026))}px Quicksand, 'Segoe UI', sans-serif`;
-            ctx.fillText(`+${formatMoneyShort(celebration.total)}`, cx, cy + Math.min(58, height * 0.07));
-            if (celebration.bonus > 0) {
-                ctx.fillStyle = "rgba(253, 224, 71, 0.75)";
-                ctx.font = "800 11px Quicksand, 'Segoe UI', sans-serif";
-                ctx.fillText(
-                    `${formatMoneyShort(celebration.bonus)} solve bonus`,
-                    cx,
-                    cy + Math.min(78, height * 0.094),
-                );
-            }
-            ctx.restore();
-        }
+    if (celebrating) {
+        drawConfetti(ctx, left, top, area.width, area.height);
+        drawBanner(ctx, left + area.width / 2, top + area.height * BANNER_FRACTION, area.width, time);
     }
 }

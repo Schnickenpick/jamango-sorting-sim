@@ -1,6 +1,6 @@
-import { ALGORITHM_BY_ID, STARTER_ALGORITHM } from "./algorithms";
-import { STARTING_MONEY, TIER_ORDER, maxUpgradeLevel, tierRank } from "./config";
-import type { SaveData, Upgrades } from "./types";
+import { STARTER_ALGORITHM, getAlgorithm } from "./algorithms";
+import { STARTING_MONEY, TIER_ORDER, UPGRADES, defaultUpgrades, tierRank } from "./config";
+import type { SaveData } from "./types";
 
 export function createDefaultSave(): SaveData {
     return {
@@ -8,9 +8,11 @@ export function createDefaultSave(): SaveData {
         money: STARTING_MONEY,
         owned: [STARTER_ALGORITHM],
         active: STARTER_ALGORITHM,
-        upgrades: { bars: 0, payout: 0, speed: 0 },
+        upgrades: defaultUpgrades(),
         totalSorted: 0,
         totalRounds: 0,
+        casesOpened: 0,
+        playtime: 0,
     };
 }
 
@@ -34,7 +36,7 @@ export function sanitizeSave(raw: unknown): SaveData {
     const owned = new Set<string>([STARTER_ALGORITHM]);
     if (Array.isArray(source.owned)) {
         for (const id of source.owned) {
-            if (typeof id === "string" && ALGORITHM_BY_ID[id]) owned.add(id);
+            if (getAlgorithm(id)) owned.add(id);
         }
     }
     save.owned = Array.from(owned);
@@ -43,18 +45,22 @@ export function sanitizeSave(raw: unknown): SaveData {
         save.active = source.active;
     } else {
         save.active = [...owned].sort(
-            (a, b) => tierRank(ALGORITHM_BY_ID[b].tier) - tierRank(ALGORITHM_BY_ID[a].tier),
+            (a, b) => tierRank(getAlgorithm(b).tier) - tierRank(getAlgorithm(a).tier),
         )[0] ?? STARTER_ALGORITHM;
     }
 
     const upgrades = source.upgrades && typeof source.upgrades === "object" ? source.upgrades : {};
-    const ids: (keyof Upgrades)[] = ["bars", "payout", "speed"];
-    for (const id of ids) {
-        save.upgrades[id] = intLevel(upgrades[id], maxUpgradeLevel(id));
+    // Only known upgrade ids survive (unknown ids are dropped); levels are clamped to each maxLevel.
+    // Own properties only, so prototype keys in the source can't inject a level.
+    for (const def of UPGRADES) {
+        save.upgrades[def.id] = Object.hasOwn(upgrades, def.id) ? intLevel(upgrades[def.id], def.maxLevel) : 0;
     }
 
     save.totalSorted = Math.floor(finiteNumber(source.totalSorted, 0, 0, 1_000_000_000_000));
     save.totalRounds = Math.floor(finiteNumber(source.totalRounds, 0, 0, 1_000_000_000_000));
+    // Added after v1 shipped: older saves lack them and start at 0 (no version bump needed).
+    save.casesOpened = Math.floor(finiteNumber(source.casesOpened, 0, 0, 1_000_000_000_000));
+    save.playtime = Math.floor(finiteNumber(source.playtime, 0, 0, 1_000_000_000_000));
     return save;
 }
 
@@ -67,6 +73,8 @@ export function cloneSave(save: SaveData): SaveData {
         upgrades: { ...save.upgrades },
         totalSorted: save.totalSorted,
         totalRounds: save.totalRounds,
+        casesOpened: save.casesOpened,
+        playtime: save.playtime,
     };
 }
 

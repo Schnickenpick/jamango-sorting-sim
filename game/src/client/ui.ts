@@ -1,65 +1,34 @@
 import * as J from "jamango";
-import { TIER_INFO } from "../shared/config";
-import { formatInt, formatMoney, formatMoneyCompact, formatMoneyShort } from "../shared/format";
 import type { Panel } from "../shared/types";
-import {
-    closePanel,
-    closeReveal,
-    currentAlgorithm,
-    currentSpeed,
-    perBarReward,
-    setPanel,
-    shuffleNow,
-    solveBonus,
-    state,
-} from "./game";
-import { buildPanelBody, buildRevealCard } from "./uiPanels";
-import { startCaseReveal } from "./caseOpening";
-import { el, setTierVars } from "./uiDom";
+import { closePanel, setPanel, state } from "./game";
+import { caseEscape, initCaseOverlay, syncCase } from "./caseOpening";
+import { el, setTint } from "./uiDom";
+import { buildLeaderboard, leaderboardEscape, syncLeaderboard } from "./uiLeaderboard";
+import { PANEL_TABS, buildHud, syncHud } from "./uiHud";
+import { buildPanelBody, syncAffordability } from "./uiPanels";
+import { clearPending, tickPending } from "./uiPending";
 import { UI_CSS, UI_STYLE_ID } from "./uiStyles";
 
+/** UI entry point: builds the DOM once and syncs it from onGameRender. */
 type OpenPanel = Exclude<Panel, null>;
 
 interface Refs {
     root: HTMLDivElement;
-    money: HTMLElement;
-    status: HTMLElement;
-    algoBadge: HTMLElement;
-    algoDot: HTMLElement;
-    algoName: HTMLElement;
-    algoTier: HTMLElement;
-    algoPayout: HTMLElement;
-    sorted: HTMLElement;
-    bars: HTMLElement;
-    speed: HTMLElement;
     scrim: HTMLElement;
     side: HTMLElement;
-    tabs: HTMLElement;
+    tabs: Map<OpenPanel, HTMLButtonElement>;
     body: HTMLElement;
-    shuffle: HTMLElement;
-    shuffleSub: HTMLElement;
-    toast: HTMLElement;
-    reveal: HTMLElement;
-    revealCard: HTMLElement;
 }
 
 let refs: Refs | null = null;
+let lastFrame = 0;
 
 const last = {
-    money: -1,
-    sorted: -1,
-    bars: -1,
-    speed: "",
-    algoId: "",
-    payout: -1,
-    bonus: -1,
-    sortedPhase: false,
     panel: undefined as OpenPanel | undefined,
     panelRev: -1,
     sideOpen: undefined as boolean | undefined,
-    revealSeq: -1,
-    toastSeq: -1,
-    shuffleText: "",
+    spendable: -1,
+    shown: -1,
 };
 
 function injectStyles(): void {
@@ -69,228 +38,126 @@ function injectStyles(): void {
         style.id = UI_STYLE_ID;
         document.head.appendChild(style);
     }
-    style.textContent = UI_CSS;
+    if (style.textContent !== UI_CSS) style.textContent = UI_CSS;
 }
 
-function makeChip(icon: string): { node: HTMLElement; value: HTMLElement } {
-    const node = el("div", "ss-chip");
-    node.appendChild(el("span", "ss-chip-ico", icon));
-    const value = el("b", undefined, "0");
-    node.appendChild(value);
-    return { node, value };
+function swallow(event: Event): void {
+    event.preventDefault();
+    event.stopPropagation();
 }
 
-function makeNavButton(emoji: string, label: string, panel: OpenPanel): HTMLButtonElement {
-    const button = el("button", "ss-nav-btn", emoji);
-    button.type = "button";
-    button.title = label;
-    button.setAttribute("aria-label", label);
-    button.addEventListener("pointerdown", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        setPanel(panel);
+function buildSide(root: HTMLElement): Pick<Refs, "scrim" | "side" | "tabs" | "body"> {
+    const scrim = el("div", "ss-scrim");
+    scrim.addEventListener("pointerdown", (event) => {
+        swallow(event);
+        closePanel();
     });
-    return button;
+
+    const side = el("aside", "ss-side");
+    const head = el("div", "ss-side-head");
+    const tabsWrap = el("div", "ss-tabs");
+    const tabs = new Map<OpenPanel, HTMLButtonElement>();
+    for (const tab of PANEL_TABS) {
+        const button = el("button", "ss-tab");
+        button.type = "button";
+        setTint(button, tab.color);
+        button.appendChild(el("span", "ss-tab-ico", tab.icon));
+        button.appendChild(el("span", "ss-tab-label", tab.label));
+        button.appendChild(el("kbd", "ss-tab-key", tab.key));
+        button.addEventListener("pointerdown", (event) => {
+            swallow(event);
+            if (state.ui.panel !== tab.panel || !state.ui.sideOpen) setPanel(tab.panel);
+        });
+        tabsWrap.appendChild(button);
+        tabs.set(tab.panel, button);
+    }
+    const close = el("button", "ss-close", "✕");
+    close.type = "button";
+    close.title = "Close";
+    close.setAttribute("aria-label", "Close");
+    close.addEventListener("pointerdown", (event) => {
+        swallow(event);
+        closePanel();
+    });
+    head.append(tabsWrap, close);
+
+    const body = el("div", "ss-side-body");
+    side.append(head, body);
+    root.append(scrim, side);
+    return { scrim, side, tabs, body };
 }
 
 function build(): void {
     const host = J.uiElement;
     if (!host) return;
-
-    const existing = document.getElementById("ss-root");
-    if (existing) existing.remove();
+    document.getElementById("ss-root")?.remove();
+    clearPending();
 
     const root = el("div");
     root.id = "ss-root";
-
-    // Top bar: algorithm on the left, money in the middle, stats/nav on the right.
-    const head = el("header", "ss-head");
-
-    const headLeft = el("div", "ss-head-left");
-    const algoBadge = el("div", "ss-algo-badge");
-    const algoDot = el("span", "ss-dot");
-    const algoContent = el("div", "ss-algo-content");
-    const algoName = el("b", "ss-algo-name", "Bubble Sort");
-    const algoLine = el("div", "ss-algo-line");
-    const algoTier = el("span", "ss-tier-chip", "Common");
-    const algoPayout = el("span", "ss-algo-payout", "+$1 / bar");
-    algoLine.append(algoTier, algoPayout);
-    algoContent.append(algoName, algoLine);
-    algoBadge.append(algoDot, algoContent);
-    headLeft.appendChild(algoBadge);
-
-    const moneyWrap = el("div", "ss-money-wrap");
-    const money = el("div", "ss-money-value", "$100");
-    const status = el("div", "ss-status", "SORTING");
-    moneyWrap.append(money, status);
-
-    const headRight = el("div", "ss-head-right");
-    const stats = el("div", "ss-head-stats");
-    const sorted = makeChip("✅");
-    const bars = makeChip("📊");
-    const speed = makeChip("⚡");
-    stats.append(sorted.node, bars.node, speed.node);
-
-    const nav = el("div", "ss-nav");
-    nav.append(
-        makeNavButton("⚙️", "Upgrades", "upgrades"),
-        makeNavButton("🎁", "Crates", "shop"),
-        makeNavButton("🧠", "Algorithms", "algorithms"),
-    );
-    headRight.append(stats, nav);
-
-    head.append(headLeft, moneyWrap, headRight);
-
-    // Mobile scrim behind the side drawer.
-    const scrim = el("div", "ss-scrim");
-    scrim.addEventListener("pointerdown", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        closePanel();
-    });
-
-    // Always-visible side panel on wide screens, slide-in drawer on narrow screens.
-    const side = el("aside", "ss-side");
-    const sideHead = el("div", "ss-side-head");
-    const tabs = el("div", "ss-tabs");
-    const sideClose = el("button", "ss-icon-btn ss-side-close", "✕");
-    sideClose.type = "button";
-    sideClose.title = "Close";
-    sideClose.setAttribute("aria-label", "Close");
-    sideClose.addEventListener("pointerdown", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        closePanel();
-    });
-    sideHead.append(tabs, sideClose);
-
-    const body = el("div", "ss-side-body");
-    side.append(sideHead, body);
-
-    // Center shuffle action, shown while the sorted celebration plays.
-    const shuffle = el("div", "ss-shuffle");
-    const shuffleButton = el("button", "ss-shuffle-btn", "SHUFFLE");
-    shuffleButton.type = "button";
-    shuffleButton.addEventListener("pointerdown", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        shuffleNow();
-    });
-    const shuffleSub = el("div", "ss-shuffle-sub", "auto shuffle in 0.0s");
-    shuffle.append(shuffleButton, shuffleSub);
-
-    const toast = el("div", "ss-toast");
-
-    const reveal = el("div", "ss-reveal");
-    const revealCard = el("div", "ss-reveal-wrap");
-    reveal.appendChild(revealCard);
-    reveal.addEventListener("pointerdown", (event) => {
-        if (event.target === reveal) closeReveal();
-    });
-
-    root.append(head, scrim, side, shuffle, toast, reveal);
+    buildHud(root);
+    const side = buildSide(root);
+    buildLeaderboard(root);
+    initCaseOverlay(root);
     host.appendChild(root);
 
-    refs = {
-        root,
-        money,
-        status,
-        algoBadge,
-        algoDot,
-        algoName,
-        algoTier,
-        algoPayout,
-        sorted: sorted.value,
-        bars: bars.value,
-        speed: speed.value,
-        scrim,
-        side,
-        tabs,
-        body,
-        shuffle,
-        shuffleSub,
-        toast,
-        reveal,
-        revealCard,
-    };
-
-    last.money = -1;
-    last.sorted = -1;
-    last.bars = -1;
-    last.speed = "";
-    last.algoId = "";
-    last.payout = -1;
-    last.bonus = -1;
-    last.sortedPhase = false;
+    refs = { root, ...side };
     last.panel = undefined;
     last.panelRev = -1;
     last.sideOpen = undefined;
-    last.revealSeq = -1;
-    last.toastSeq = -1;
-    last.shuffleText = "";
-}
-
-const PANEL_TABS: Array<[OpenPanel, string]> = [
-    ["upgrades", "⚙️ Upgrades"],
-    ["shop", "🎁 Crates"],
-    ["algorithms", "🧠 Algos"],
-];
-
-function renderTabs(active: OpenPanel): void {
-    if (!refs) return;
-    refs.tabs.replaceChildren();
-    for (const [panel, label] of PANEL_TABS) {
-        const button = el("button", panel === active ? "ss-tab active" : "ss-tab", label);
-        button.type = "button";
-        button.addEventListener("pointerdown", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (state.ui.panel !== panel || !state.ui.sideOpen) setPanel(panel);
-        });
-        refs.tabs.appendChild(button);
-    }
+    last.spendable = -1;
+    last.shown = -1;
 }
 
 function activePanel(): OpenPanel {
     return state.ui.panel ?? "upgrades";
 }
 
-function syncPanel(resetScroll: boolean): void {
+function syncPanel(force: boolean): void {
     if (!refs) return;
     const panel = activePanel();
-    renderTabs(panel);
-    refs.body.replaceChildren(buildPanelBody(panel));
-    if (resetScroll) refs.body.scrollTop = 0;
-}
-
-function syncReveal(): void {
-    if (!refs) return;
-    const reveal = state.ui.reveal;
-    if (reveal) {
-        refs.reveal.classList.add("open");
-        const card = buildRevealCard(reveal);
-        refs.revealCard.replaceChildren(card);
-        startCaseReveal(card);
-    } else {
-        refs.reveal.classList.remove("open");
-        refs.revealCard.replaceChildren();
+    const panelChanged = panel !== last.panel;
+    if (force || panelChanged || state.rev !== last.panelRev) {
+        for (const [key, button] of refs.tabs) button.classList.toggle("active", key === panel);
+        const scroll = refs.body.scrollTop;
+        refs.body.replaceChildren(buildPanelBody(panel));
+        refs.body.scrollTop = force || panelChanged ? 0 : scroll;
+        last.panel = panel;
+        last.panelRev = state.rev;
+        last.spendable = -1;
+    }
+    // Affordability follows spendable money (server-confirmed only), the same balance the
+    // client pre-check and the server use. The HUD's displayMoney only adds the "after this
+    // round" hint for prices that unconfirmed round earnings will cover.
+    const spendable = Math.floor(state.money);
+    const shown = Math.floor(state.displayMoney);
+    if (spendable !== last.spendable || shown !== last.shown) {
+        syncAffordability(spendable, shown);
+        last.spendable = spendable;
+        last.shown = shown;
+    }
+    if (force || state.ui.sideOpen !== last.sideOpen) {
+        refs.side.classList.toggle("open", state.ui.sideOpen);
+        refs.scrim.classList.toggle("open", state.ui.sideOpen);
+        last.sideOpen = state.ui.sideOpen;
     }
 }
 
-function syncShuffle(): void {
-    if (!refs) return;
-    const celebrating = state.phase === "celebrate";
-    refs.shuffle.classList.toggle("show", celebrating);
-    if (!celebrating) return;
+function frameDt(dt: number | undefined): number {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const measured = lastFrame > 0 ? (now - lastFrame) / 1000 : 0;
+    lastFrame = now;
+    const value = typeof dt === "number" && dt >= 0 ? dt : measured;
+    return Math.min(0.1, Math.max(0, value));
+}
 
-    const celebration = state.celebrate;
-    const lastStart = (state.n - 1) * celebration.stagger;
-    const remaining = Math.max(0, lastStart + celebration.hold - celebration.t);
-    const text = `auto shuffle in ${remaining.toFixed(1)}s`;
-    if (text !== last.shuffleText) {
-        refs.shuffleSub.textContent = text;
-        last.shuffleText = text;
-    }
+function syncAll(force: boolean, dt: number): void {
+    if (!refs) return;
+    syncHud(force, dt);
+    syncPanel(force);
+    tickPending(dt);
+    syncCase(dt);
+    syncLeaderboard();
 }
 
 export function initUI(): boolean {
@@ -298,7 +165,7 @@ export function initUI(): boolean {
     injectStyles();
     build();
     if (!refs) return false;
-    syncUI(true);
+    syncAll(true, 0);
     return true;
 }
 
@@ -306,90 +173,12 @@ export function isUIReady(): boolean {
     return refs !== null;
 }
 
-export function syncUI(force = false): void {
-    if (!refs) return;
+/** Call from J.onGameRender. Pass the render dt; falls back to a measured frame delta. */
+export function syncUI(dt?: number): void {
+    syncAll(false, frameDt(dt));
+}
 
-    const money = Math.floor(state.money);
-    if (force || money !== last.money) {
-        refs.money.textContent = formatMoneyCompact(money);
-        last.money = money;
-    }
-
-    const totalSorted = Math.floor(state.totalSorted);
-    if (force || totalSorted !== last.sorted) {
-        refs.sorted.textContent = formatInt(totalSorted);
-        last.sorted = totalSorted;
-    }
-
-    if (force || state.n !== last.bars) {
-        refs.bars.textContent = formatInt(state.n);
-        last.bars = state.n;
-    }
-
-    const speed = `${(currentSpeed() * currentAlgorithm().speed).toFixed(2)}x`;
-    if (force || speed !== last.speed) {
-        refs.speed.textContent = speed;
-        last.speed = speed;
-    }
-
-    const algorithm = currentAlgorithm();
-    if (force || algorithm.id !== last.algoId) {
-        const info = TIER_INFO[algorithm.tier];
-        refs.algoName.textContent = algorithm.name;
-        refs.algoTier.textContent = info.label;
-        setTierVars(refs.algoTier, algorithm.tier);
-        setTierVars(refs.algoBadge, algorithm.tier);
-        refs.algoDot.style.background = info.color;
-        refs.algoDot.style.color = info.color;
-        last.algoId = algorithm.id;
-    }
-
-    const payout = perBarReward();
-    const bonus = solveBonus();
-    if (force || payout !== last.payout || bonus !== last.bonus) {
-        refs.algoPayout.textContent = `+${formatMoneyShort(payout)} / bar`;
-        refs.algoBadge.title = `Each bar pays ${formatMoney(payout)} when it locks into place. Full solve bonus: ${formatMoney(bonus)}.`;
-        last.payout = payout;
-        last.bonus = bonus;
-    }
-
-    const sortedPhase = state.phase === "celebrate";
-    if (force || sortedPhase !== last.sortedPhase) {
-        refs.status.textContent = sortedPhase ? "SORTED!" : "SORTING";
-        refs.status.classList.toggle("sorted", sortedPhase);
-        last.sortedPhase = sortedPhase;
-    }
-
-    const panel = activePanel();
-    const panelChanged = panel !== last.panel;
-    if (force || panelChanged || state.rev !== last.panelRev) {
-        syncPanel(force || panelChanged);
-        last.panel = panel;
-        last.panelRev = state.rev;
-    }
-
-    if (force || state.ui.sideOpen !== last.sideOpen) {
-        refs.side.classList.toggle("open", state.ui.sideOpen);
-        refs.scrim.classList.toggle("open", state.ui.sideOpen);
-        last.sideOpen = state.ui.sideOpen;
-    }
-
-    if (force || state.ui.revealSeq !== last.revealSeq) {
-        last.revealSeq = state.ui.revealSeq;
-        syncReveal();
-    }
-
-    if (force || state.ui.toastSeq !== last.toastSeq) {
-        last.toastSeq = state.ui.toastSeq;
-        const toast = state.ui.toast;
-        if (toast) {
-            refs.toast.textContent = toast.text;
-            refs.toast.style.color = toast.color;
-            refs.toast.classList.add("show");
-        } else {
-            refs.toast.classList.remove("show");
-        }
-    }
-
-    syncShuffle();
+/** Escape handling for UI overlays. Returns true when the UI consumed the key. */
+export function handleUiEscape(): boolean {
+    return caseEscape() || leaderboardEscape();
 }

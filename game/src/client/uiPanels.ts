@@ -1,228 +1,316 @@
 import { ALGORITHMS } from "../shared/algorithms";
-import { LOOT_BOXES, TIER_INFO, TIER_ORDER, UPGRADES, upgradeCost } from "../shared/config";
+import {
+    LOOT_BOXES,
+    TIER_ORDER,
+    UPGRADES,
+    getUpgrade,
+    isUpgradeUnlocked,
+    upgradeCost,
+    upgradeLevel,
+} from "../shared/config";
+import type { LootBoxDef, UpgradeDef } from "../shared/config";
 import { formatMoney, formatMoneyCompact } from "../shared/format";
-import type { AlgorithmMeta, AlgorithmTier, Panel, Reveal } from "../shared/types";
-import { buyUpgrade, boxHasNewDrops, closeReveal, openBox, selectAlgorithm, state } from "./game";
-import { buildCaseReveal } from "./caseOpening";
-import { actionButton, el, rowAction, setTierVars, tierChip } from "./uiDom";
+import type { ActionKind, AlgorithmMeta, Panel } from "../shared/types";
+import { boxHasNewDrops, buyUpgrade, isActionPending, openBox, selectAlgorithm, state } from "./game";
+import { isCaseBusy, startCasePending } from "./caseOpening";
+import { chunkyButton, el, iconEl, priceButton, replayClass, setTierVars, setTint, tierChip } from "./uiDom";
+import { isPending, markPending } from "./uiPending";
+import { crateIcon, tierGlyph, tierView } from "./uiTier";
 
-const BOX_ICONS: Record<string, string> = {
-    common: "📦",
-    rare: "🎁",
-    epic: "🏆",
-    legendary: "💎",
-    mythic: "🌌",
-};
+// ---------- affordability (updated per money change without rebuilding) ----------
 
-const UPGRADE_ACCENTS: Record<string, [string, string]> = {
-    bars: ["#38bdf8", "rgba(56, 189, 248, 0.16)"],
-    payout: ["#fbbf24", "rgba(251, 191, 36, 0.16)"],
-    speed: ["#a855f7", "rgba(168, 85, 247, 0.16)"],
-};
+type Afford = "can" | "soon" | "cant";
 
-function setAccent(node: HTMLElement, color: string, soft: string): void {
-    node.style.setProperty("--tier", color);
-    node.style.setProperty("--tier-soft", soft);
+interface PriceRef {
+    button: HTMLButtonElement;
+    cost: number;
+    afford: Afford | null;
+}
+
+const priceRefs: PriceRef[] = [];
+
+const SOON_TITLE = "Affordable after this round's earnings are confirmed";
+
+function trackPrice(button: HTMLButtonElement, cost: number): void {
+    priceRefs.push({ button, cost, afford: null });
+}
+
+/**
+ * `spendable` is server-confirmed money (what a purchase can actually use); `shown` is the HUD
+ * balance including unconfirmed round earnings. Prices only `shown` covers get the "soon" hint.
+ */
+export function syncAffordability(spendable: number, shown: number): void {
+    for (const ref of priceRefs) {
+        const afford: Afford = spendable >= ref.cost ? "can" : shown >= ref.cost ? "soon" : "cant";
+        if (afford === ref.afford) continue;
+        ref.button.classList.toggle("cant", afford === "cant");
+        ref.button.classList.toggle("soon", afford === "soon");
+        if (afford === "soon") ref.button.title = SOON_TITLE;
+        else ref.button.removeAttribute("title");
+        ref.afford = afford;
+    }
 }
 
 function priceText(value: number): string {
     return value >= 1_000_000 ? formatMoneyCompact(value) : formatMoney(value);
 }
 
-interface RowParts {
-    row: HTMLDivElement;
-    main: HTMLDivElement;
+/**
+ * Shared press handler. Actions are server requests: they pre-check (and explain any refusal
+ * with a toast) and return false when nothing was sent. Only a sent request goes pending; the
+ * panel then rebuilds (rev bump) with the pending spinner derived from `state.pending`.
+ */
+function pressAction(button: HTMLButtonElement, action: () => boolean): void {
+    if (isPending(button)) return;
+    if (isActionPending() || !action()) {
+        replayClass(button, "nope");
+        return;
+    }
+    markPending(button);
 }
 
-function sideRow(icon: string, tier: AlgorithmTier, title: string, meta: string): RowParts {
-    const row = el("div", "ss-row");
-    setTierVars(row, tier);
-    row.appendChild(el("div", "ss-row-icon", icon));
-
-    const main = el("div", "ss-row-main");
-    const titleRow = el("div", "ss-row-title");
-    titleRow.appendChild(el("b", undefined, title));
-    if (meta) titleRow.appendChild(el("span", undefined, meta));
-    main.appendChild(titleRow);
-    row.appendChild(main);
-
-    return { row, main };
+/** True when this button's request is the one in flight. */
+function isRequestInFlight(kind: ActionKind, key: string): boolean {
+    return state.pending !== null && state.pending.kind === kind && state.pending.key === key;
 }
 
-function rowSub(text: string): HTMLDivElement {
-    return el("div", "ss-row-sub", text);
+/** Built-in pending look for a rebuilt button whose request is still in flight. */
+function showInFlight(button: HTMLButtonElement, kind: ActionKind, key: string): void {
+    if (isRequestInFlight(kind, key)) button.classList.add("pending");
 }
 
-function rowTrack(fraction: number): HTMLDivElement {
-    const track = el("div", "ss-row-track");
-    const fill = el("div", "ss-row-fill");
-    fill.style.width = `${Math.max(0, Math.min(1, fraction)) * 100}%`;
+function progressCard(icon: string, label: string, have: number, total: number): HTMLElement {
+    const card = el("div", "ss-progress-card");
+    const row = el("div", "ss-progress-row");
+    row.appendChild(el("b", undefined, `${icon} ${label}`));
+    row.appendChild(el("span", undefined, `${have} / ${total}`));
+    card.appendChild(row);
+    const track = el("div", "ss-track");
+    const fill = el("div", "ss-track-fill rainbow");
+    fill.style.width = `${total > 0 ? Math.round((have / total) * 100) : 0}%`;
     track.appendChild(fill);
-    return track;
+    card.appendChild(track);
+    return card;
+}
+
+function groupHead(icon: string, label: string, count: string): HTMLElement {
+    const head = el("div", "ss-group-head");
+    head.appendChild(iconEl("ss-group-ico", icon));
+    head.appendChild(el("h3", undefined, label));
+    if (count) head.appendChild(el("span", "ss-group-count", count));
+    head.appendChild(el("div", "ss-group-line"));
+    return head;
+}
+
+// ---------- upgrades ----------
+
+const STAT_META: Record<string, { label: string; icon: string; color: string }> = {
+    bars: { label: "Bars", icon: "📊", color: "#4cc9ff" },
+    payout: { label: "Money", icon: "💰", color: "#ffd23f" },
+    speed: { label: "Speed", icon: "⚡", color: "#c38bff" },
+};
+
+function statOf(def: UpgradeDef): string {
+    return def.stat;
+}
+
+function statMeta(stat: string): { label: string; icon: string; color: string } {
+    return STAT_META[stat] ?? { label: stat.charAt(0).toUpperCase() + stat.slice(1), icon: "✨", color: "#7ef0c1" };
+}
+
+/** "Unlocks at Money Per Bar Lv 8 (now Lv 3)", from the upgrade's `unlockAt`. */
+function unlockText(def: UpgradeDef): string {
+    const req = def.unlockAt;
+    if (!req) return "Locked: keep upgrading to unlock";
+    const name = getUpgrade(req.upgrade)?.name ?? req.upgrade;
+    return `Unlocks at ${name} Lv ${req.level} (now Lv ${upgradeLevel(state.upgrades, req.upgrade)})`;
+}
+
+function upgradeCard(def: UpgradeDef, color: string): HTMLElement {
+    const level = upgradeLevel(state.upgrades, def.id);
+    const maxed = level >= def.maxLevel;
+    const unlocked = isUpgradeUnlocked(state.upgrades, def);
+    const card = el("div", unlocked ? "ss-card" : "ss-card locked");
+    setTint(card, color);
+    card.title = def.description;
+
+    card.appendChild(el("div", "ss-card-icon", unlocked ? def.icon : "🔒"));
+    const main = el("div", "ss-card-main");
+    const title = el("div", "ss-card-title");
+    title.appendChild(el("b", undefined, def.name));
+    title.appendChild(el("span", "ss-lv", `LV ${level}/${def.maxLevel}`));
+    main.appendChild(title);
+
+    let sub: string;
+    if (!unlocked) sub = unlockText(def);
+    else if (maxed) sub = `${def.currentText(level)} · maxed out!`;
+    else sub = `${def.currentText(level)} → ${def.nextText(level)}`;
+    main.appendChild(el("div", "ss-card-sub", sub));
+    main.appendChild(el("div", "ss-card-desc", def.description));
+
+    const track = el("div", "ss-track small");
+    const fill = el("div", "ss-track-fill");
+    fill.style.width = `${Math.round((Math.min(level, def.maxLevel) / Math.max(1, def.maxLevel)) * 100)}%`;
+    track.appendChild(fill);
+    main.appendChild(track);
+    card.appendChild(main);
+
+    if (!unlocked) card.appendChild(chunkyButton("LOCKED", "gray", null));
+    else if (maxed) card.appendChild(chunkyButton("MAX ✓", "owned", null));
+    else {
+        const cost = upgradeCost(def, level);
+        const button = priceButton("UPGRADE", priceText(cost), (btn) => pressAction(btn, () => buyUpgrade(def.id)));
+        showInFlight(button, "upgrade", def.id);
+        trackPrice(button, cost);
+        card.appendChild(button);
+    }
+    return card;
 }
 
 function buildUpgrades(): HTMLElement {
-    const list = el("div", "ss-list");
-
+    const stack = el("div", "ss-stack");
+    const groups = new Map<string, UpgradeDef[]>();
     for (const def of UPGRADES) {
-        const level = state.upgrades[def.id];
-        const maxed = level >= def.maxLevel;
-        const cost = upgradeCost(def, level);
-        const [color, soft] = UPGRADE_ACCENTS[def.id] ?? ["#38bdf8", "rgba(56, 189, 248, 0.16)"];
-
-        const { row, main } = sideRow(def.icon, "common", def.name, `LV ${level}/${def.maxLevel}`);
-        setAccent(row, color, soft);
-        main.appendChild(rowSub(maxed ? "Fully upgraded" : `${def.currentText(level)} → ${def.nextText(level)}`));
-        main.appendChild(rowTrack(level / def.maxLevel));
-
-        const button = rowAction(maxed ? "MAX" : priceText(cost), maxed, () => buyUpgrade(def.id));
-        if (maxed) button.classList.add("owned");
-        row.appendChild(button);
-        list.appendChild(row);
+        const stat = statOf(def);
+        const list = groups.get(stat);
+        if (list) list.push(def);
+        else groups.set(stat, [def]);
     }
 
-    return list;
+    for (const [stat, defs] of groups) {
+        const meta = statMeta(stat);
+        const section = el("section", "ss-group");
+        setTint(section, meta.color);
+        section.appendChild(groupHead(meta.icon, meta.label, defs.length > 1 ? `${defs.length}` : ""));
+        const list = el("div", "ss-list");
+        for (const def of defs) list.appendChild(upgradeCard(def, meta.color));
+        section.appendChild(list);
+        stack.appendChild(section);
+    }
+    return stack;
 }
 
-function oddsText(box: (typeof LOOT_BOXES)[number]): string {
-    return TIER_ORDER.filter((tier) => (box.odds[tier] ?? 0) > 0)
-        .map((tier) => `${TIER_INFO[tier].label} ${box.odds[tier]}%`)
-        .join(" · ");
-}
+// ---------- crates ----------
 
-function oddsBar(box: (typeof LOOT_BOXES)[number]): HTMLElement {
+function oddsBar(box: LootBoxDef): HTMLElement {
+    const wrap = el("div", "ss-odds-wrap");
     const bar = el("div", "ss-odds");
+    const legend = el("div", "ss-odds-legend");
+    let total = 0;
+    for (const tier of TIER_ORDER) total += Math.max(0, box.odds[tier] ?? 0);
     for (const tier of TIER_ORDER) {
-        const weight = box.odds[tier] ?? 0;
-        if (weight <= 0) continue;
+        const weight = Math.max(0, box.odds[tier] ?? 0);
+        if (weight <= 0 || total <= 0) continue;
+        const pct = (weight / total) * 100;
+        const color = tierView(tier).color;
         const segment = el("span");
-        segment.style.width = `${weight}%`;
-        segment.style.background = TIER_INFO[tier].color;
+        segment.style.width = `${pct}%`;
+        segment.style.background = color;
         bar.appendChild(segment);
+        const item = el("span", "ss-odds-item");
+        item.title = tierView(tier).label;
+        const dot = el("i");
+        dot.style.background = color;
+        item.appendChild(dot);
+        item.appendChild(document.createTextNode(`${pct >= 1 ? Math.round(pct) : pct.toFixed(1)}%`));
+        legend.appendChild(item);
     }
-    return bar;
-}
-
-function collectionBar(): HTMLElement {
-    const owned = state.owned.length;
-    const total = ALGORITHMS.length;
-    const wrap = el("div", "ss-collection");
-
-    const row = el("div", "ss-collection-row");
-    row.appendChild(el("b", undefined, `Algorithms ${owned} / ${total}`));
-    row.appendChild(el("span", undefined, `${Math.round((owned / total) * 100)}%`));
-    wrap.appendChild(row);
-
-    const track = el("div", "ss-collection-track");
-    const fill = el("div", "ss-collection-fill");
-    fill.style.width = `${Math.round((owned / total) * 100)}%`;
-    track.appendChild(fill);
-    wrap.appendChild(track);
-
+    wrap.append(bar, legend);
     return wrap;
 }
 
-function buildShop(): HTMLElement {
-    const list = el("div", "ss-list");
-    list.appendChild(collectionBar());
+function crateCard(box: LootBoxDef): HTMLElement {
+    const hasNew = boxHasNewDrops(box);
+    const card = el("div", hasNew ? "ss-crate" : "ss-crate done");
+    setTierVars(card, box.tier);
+    card.title = box.description;
 
-    for (const box of LOOT_BOXES) {
-        const info = TIER_INFO[box.tier];
-        const hasNew = boxHasNewDrops(box);
-        const { row, main } = sideRow(BOX_ICONS[box.tier] ?? "📦", box.tier, box.name, info.label);
-        main.appendChild(rowSub(hasNew ? oddsText(box) : "All drops collected"));
-        main.appendChild(oddsBar(box));
-        const button = hasNew
-            ? rowAction(priceText(box.price), false, () => openBox(box.id))
-            : rowAction("COMPLETE", true, () => undefined);
-        if (!hasNew) button.classList.add("owned");
-        row.appendChild(button);
-        list.appendChild(row);
+    const art = el("div", "ss-crate-art");
+    art.appendChild(el("span", "ss-crate-emoji", crateIcon(box as LootBoxDef & { icon?: unknown })));
+    const chip = tierChip(box.tier);
+    chip.classList.add("ss-crate-chip");
+    art.appendChild(chip);
+    card.appendChild(art);
+    card.appendChild(el("b", "ss-crate-name", box.name));
+    card.appendChild(oddsBar(box));
+
+    if (!hasNew) {
+        card.appendChild(chunkyButton("COMPLETE ✓", "owned", null));
+        return card;
     }
-
-    return list;
+    const button = priceButton("OPEN", priceText(box.price), (btn) => {
+        if (isCaseBusy()) return;
+        pressAction(btn, () => {
+            // The crate rattles in its charge phase until the server's reveal arrives
+            // (revealSeq bump) or the request fails / times out (toast).
+            if (!openBox(box.id)) return false;
+            startCasePending(box.id);
+            return true;
+        });
+    });
+    showInFlight(button, "crate", box.id);
+    trackPrice(button, box.price);
+    card.appendChild(button);
+    return card;
 }
 
-function algorithmRow(algorithm: AlgorithmMeta): HTMLElement {
+function buildShop(): HTMLElement {
+    const stack = el("div", "ss-stack");
+    stack.appendChild(progressCard("🧠", "Algorithms found", state.owned.length, ALGORITHMS.length));
+    const grid = el("div", "ss-crate-grid");
+    for (const box of LOOT_BOXES) grid.appendChild(crateCard(box));
+    stack.appendChild(grid);
+    return stack;
+}
+
+// ---------- algorithms ----------
+
+function algorithmCard(algorithm: AlgorithmMeta): HTMLElement {
     const owned = state.owned.includes(algorithm.id);
     const active = state.active === algorithm.id;
-    const meta = active ? "Equipped" : owned ? "Owned" : TIER_INFO[algorithm.tier].label;
-    const { row, main } = sideRow(owned ? "🧠" : "🔒", algorithm.tier, algorithm.name, meta);
-    main.appendChild(rowSub(`Payout ×${algorithm.bonus.toFixed(2)} · Step ×${algorithm.speed.toFixed(2)}`));
+    const card = el("div", `ss-algo${active ? " active" : owned ? " owned" : " locked"}`);
+    setTierVars(card, algorithm.tier);
+    card.title = algorithm.description;
 
-    if (active) {
-        const button = rowAction("ACTIVE", true, () => undefined);
-        button.classList.add("owned");
-        row.appendChild(button);
-    } else if (owned) {
-        row.appendChild(rowAction("EQUIP", false, () => selectAlgorithm(algorithm.id)));
-    } else {
-        const button = rowAction("LOCKED", true, () => undefined);
-        button.classList.add("locked");
-        row.appendChild(button);
-    }
+    card.appendChild(iconEl("ss-algo-ico", active ? "⭐" : owned ? tierGlyph(algorithm.tier) : "🔒"));
+    card.appendChild(el("b", "ss-algo-name", algorithm.name));
+    const stats = el("div", "ss-algo-stats");
+    stats.appendChild(el("span", undefined, `💰×${algorithm.bonus.toFixed(2)}`));
+    stats.appendChild(el("span", undefined, `⚡×${algorithm.speed.toFixed(2)}`));
+    card.appendChild(stats);
 
-    return row;
+    if (active) card.appendChild(chunkyButton("ACTIVE", "owned", null));
+    else if (owned) {
+        const equip = chunkyButton("EQUIP", "blue", (btn) => pressAction(btn, () => selectAlgorithm(algorithm.id)));
+        showInFlight(equip, "select", algorithm.id);
+        card.appendChild(equip);
+    } else card.appendChild(chunkyButton("LOCKED", "gray", null));
+    return card;
 }
 
 function buildAlgorithms(): HTMLElement {
-    const wrap = el("div");
+    const stack = el("div", "ss-stack");
+    stack.appendChild(progressCard("📚", "Collection", state.owned.length, ALGORITHMS.length));
 
     for (const tier of TIER_ORDER) {
         const algorithms = ALGORITHMS.filter((algorithm) => algorithm.tier === tier);
         if (algorithms.length === 0) continue;
         const owned = algorithms.filter((algorithm) => state.owned.includes(algorithm.id)).length;
-
-        const group = el("div", "ss-group");
-        setTierVars(group, tier);
-
-        const head = el("div", "ss-group-head");
-        head.appendChild(el("h3", undefined, TIER_INFO[tier].label));
-        head.appendChild(el("span", "ss-group-count", `${owned} / ${algorithms.length}`));
-        head.appendChild(el("div", "ss-group-line"));
-        group.appendChild(head);
-
-        const list = el("div", "ss-list");
-        for (const algorithm of algorithms) list.appendChild(algorithmRow(algorithm));
-        group.appendChild(list);
-        wrap.appendChild(group);
+        const section = el("section", "ss-group");
+        setTierVars(section, tier);
+        section.appendChild(groupHead(tierGlyph(tier), tierView(tier).label, `${owned}/${algorithms.length}`));
+        const grid = el("div", "ss-algo-grid");
+        for (const algorithm of algorithms) grid.appendChild(algorithmCard(algorithm));
+        section.appendChild(grid);
+        stack.appendChild(section);
     }
-
-    return wrap;
+    return stack;
 }
 
 export function buildPanelBody(panel: Exclude<Panel, null>): HTMLElement {
-    if (panel === "upgrades") return buildUpgrades();
-    if (panel === "shop") return buildShop();
-    return buildAlgorithms();
-}
-
-export function buildRevealCard(reveal: Reveal): HTMLElement {
-    const card = el("div", "ss-reveal-card");
-
-    if (reveal.kind === "refund") {
-        const complete = reveal.reason !== "no-drop";
-        setTierVars(card, complete ? "mythic" : "legendary");
-        card.appendChild(el("div", "ss-reveal-kicker", `Crate opened · ${reveal.boxName}`));
-        const badge = tierChip(complete ? "mythic" : "legendary");
-        badge.className = "ss-reveal-tier";
-        card.appendChild(badge);
-        card.appendChild(el("h2", "ss-reveal-title", complete ? "Collection Complete" : "Nothing New"));
-        card.appendChild(el("div", "ss-reveal-refund", `+${formatMoney(reveal.refund ?? 0)}`));
-        card.appendChild(
-            el(
-                "p",
-                "ss-reveal-desc",
-                complete
-                    ? `You already own every sorting algorithm. The ${reveal.boxName} refunded ${formatMoney(reveal.refund ?? 0)}.`
-                    : `That roll had no unowned algorithm at or below its tier. The ${reveal.boxName} refunded ${formatMoney(reveal.refund ?? 0)} (25%). Better luck on the next crate.`,
-            ),
-        );
-        const actions = el("div", "ss-reveal-actions");
-        actions.appendChild(actionButton("CONTINUE", false, () => closeReveal()));
-        card.appendChild(actions);
-        return card;
-    }
-
-    return buildCaseReveal(reveal);
+    priceRefs.length = 0;
+    const body = panel === "upgrades" ? buildUpgrades() : panel === "shop" ? buildShop() : buildAlgorithms();
+    // One request at a time: dim the other buttons while the server answers.
+    body.classList.toggle("busy", isActionPending());
+    return body;
 }
